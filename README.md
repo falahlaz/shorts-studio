@@ -26,6 +26,8 @@ make build && STUDIO_DATA_DIR=./.dev STUDIO_COOKIE_SECURE=false ./bin/shorts-stu
 
 ## Deploy (arunoir)
 
+Push ke `main` → GitHub Actions: test (Go + web), lalu SSH ke arunoir lewat Cloudflare Tunnel dan jalanin `deploy/deploy.sh` (checkout `~/apps/shorts-studio/src`, backup DB, build image, `compose up`, update worker kalau berubah dan Codex lagi nganggur). Secret repo: `SSH_PRIVATE_KEY`, `SSH_HOST`, `SSH_USER`. Manual:
+
 App jalan di Docker dari `~/apps/shorts-studio` (`docker-compose.yml` + `.env`, contoh di `deploy/`). Port `127.0.0.1:8094`, publik lewat tunnel Cloudflare `shorts-studio` (`~/.cloudflared/shorts-studio.yml`, unit `cloudflared-shorts-studio` di systemd --user).
 
 ```sh
