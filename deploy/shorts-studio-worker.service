@@ -1,0 +1,23 @@
+# Host Codex worker for Shorts Studio. Install as a user unit:
+#   cp deploy/shorts-studio-worker.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now shorts-studio-worker
+[Unit]
+Description=Shorts Studio Codex worker
+After=network-online.target
+
+[Service]
+Type=simple
+# STUDIO_WORKER_TOKEN comes from the app's .env (same value).
+EnvironmentFile=%h/apps/shorts-studio/.env
+Environment=STUDIO_URL=http://127.0.0.1:8094
+Environment=CONTENT_ROOT=%h/Contents
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/apps/shorts-studio/bin/shorts-studio-worker
+Restart=always
+RestartSec=10
+# Let a running Codex job finish its report on restart.
+KillMode=mixed
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

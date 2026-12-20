@@ -1,9 +1,13 @@
 // Command probe connects to an MCP endpoint with the SDK client (newest
-// protocol) and calls ping, to check the server end to end.
+// protocol), to check the server end to end.
+//
+//	probe <url>                         list tools and call ping
+//	probe <url> <tool> '<json args>'    call one tool and print its text
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -19,6 +23,23 @@ func main() {
 		log.Fatal("connect: ", err)
 	}
 	defer s.Close()
+	if len(os.Args) >= 3 {
+		args := map[string]any{}
+		if len(os.Args) >= 4 {
+			if err := json.Unmarshal([]byte(os.Args[3]), &args); err != nil {
+				log.Fatal("args: ", err)
+			}
+		}
+		res, err := s.CallTool(ctx, &mcp.CallToolParams{Name: os.Args[2], Arguments: args})
+		if err != nil {
+			log.Fatal("call: ", err)
+		}
+		if res.IsError {
+			fmt.Print("ERROR: ")
+		}
+		fmt.Println(res.Content[0].(*mcp.TextContent).Text)
+		return
+	}
 	tools, err := s.ListTools(ctx, nil)
 	if err != nil {
 		log.Fatal("list: ", err)

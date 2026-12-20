@@ -18,6 +18,7 @@ type Config struct {
 	CookieSecure bool          // Secure flag on the session cookie
 	SessionTTL   time.Duration // lifetime of a login session
 	MCPToken     string        // shared secret for /mcp (bearer or secret path)
+	WorkerToken  string        // bearer token the host Codex worker uses on /internal/
 }
 
 func Load() (Config, error) {
@@ -29,6 +30,10 @@ func Load() (Config, error) {
 		CookieSecure: envBool("STUDIO_COOKIE_SECURE", true),
 		SessionTTL:   time.Duration(envInt("STUDIO_SESSION_DAYS", 30)) * 24 * time.Hour,
 		MCPToken:     os.Getenv("STUDIO_MCP_TOKEN"),
+		WorkerToken:  os.Getenv("STUDIO_WORKER_TOKEN"),
+	}
+	if c.WorkerToken != "" && len(c.WorkerToken) < 24 {
+		return c, fmt.Errorf("STUDIO_WORKER_TOKEN must be at least 24 characters")
 	}
 	if c.MCPToken != "" && len(c.MCPToken) < 24 {
 		return c, fmt.Errorf("STUDIO_MCP_TOKEN must be at least 24 characters")

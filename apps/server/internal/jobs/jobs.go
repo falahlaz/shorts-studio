@@ -1,0 +1,525 @@
+// Package jobs queues Codex runs and tracks them while the host worker
+// executes them. One job runs at a time across the whole studio.
+package jobs
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/events"
+)
+
+type Service struct {
+	DB       *sql.DB
+	Episodes *episode.Service
+	Events   *events.Broker
+}
+
+type Job struct {
+	ID              int64  `json:"id"`
+	EpisodeID       int64  `json:"episode_id"`
+	Code            string `json:"code"`
+	Title           string `json:"title"`
+	Kind            string `json:"kind"`
+	PromptID        *int64 `json:"prompt_id,omitempty"`
+	Status          string `json:"status"`
+	AttentionReason string `json:"attention_reason,omitempty"`
+	Revision        string `json:"revision,omitempty"`
+	CancelRequested bool   `json:"cancel_requested"`
+	CreatedAt       string `json:"created_at"`
+	StartedAt       string `json:"started_at,omitempty"`
+	FinishedAt      string `json:"finished_at,omitempty"`
+	HeartbeatAt     string `json:"heartbeat_at,omitempty"`
+	ExitCode        *int   `json:"exit_code,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	RequestedBy     string `json:"requested_by,omitempty"`
+	LastLine        string `json:"last_line,omitempty"`
+}
+
+type Event struct {
+	Seq     int64           `json:"seq"`
+	TS      string          `json:"ts"`
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+// Claim is what the worker needs to run a job. Paths are relative to the
+// content root so the host worker can resolve them against ~/Contents.
+type Claim struct {
+	Job
+	EpisodeDir     string `json:"episode_dir"`
+	Workdir        string `json:"workdir"`
+	Prompt         string `json:"prompt"`
+	ResumeSession  string `json:"resume_session,omitempty"`
+	OutputSchema   string `json:"output_schema"`
+	TimeoutMinutes int    `json:"timeout_minutes"`
+}
+
+var (
+	ErrBusy     = errors.New("episode ini sudah punya job yang antre atau jalan")
+	ErrBadStage = errors.New("tahap episode tidak cocok untuk aksi ini")
+)
+
+func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
+
+const jobCols = `j.id, j.episode_id, e.code, e.title, j.kind, j.prompt_id, j.status, COALESCE(j.attention_reason,''),
+	COALESCE(j.revision_label,''), j.cancel_requested, j.created_at, COALESCE(j.started_at,''), COALESCE(j.finished_at,''),
+	COALESCE(j.heartbeat_at,''), j.exit_code, COALESCE(j.summary,''), COALESCE(j.requested_by,''),
+	COALESCE((SELECT payload FROM job_events WHERE job_id = j.id AND type IN ('log','progress') ORDER BY seq DESC LIMIT 1), '')`
+
+func scanJob(sc interface{ Scan(...any) error }) (Job, error) {
+	var j Job
+	var last string
+	err := sc.Scan(&j.ID, &j.EpisodeID, &j.Code, &j.Title, &j.Kind, &j.PromptID, &j.Status, &j.AttentionReason, &j.Revision,
+		&j.CancelRequested, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.HeartbeatAt, &j.ExitCode, &j.Summary, &j.RequestedBy, &last)
+	j.LastLine = lineText(last)
+	return j, err
+}
+
+// lineText extracts a readable line from a stored event payload.
+func lineText(payload string) string {
+	if payload == "" {
+		return ""
+	}
+	var v struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal([]byte(payload), &v) == nil && v.Text != "" {
+		return v.Text
+	}
+	return ""
+}
+
+func (s *Service) Get(ctx context.Context, id int64) (Job, error) {
+	j, err := scanJob(s.DB.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs j JOIN episodes e ON e.id = j.episode_id WHERE j.id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return j, fmt.Errorf("job %d tidak ada", id)
+	}
+	return j, err
+}
+
+// List returns recent jobs, optionally for one episode.
+func (s *Service) List(ctx context.Context, episodeID int64, limit int) ([]Job, error) {
+	q := `SELECT ` + jobCols + ` FROM jobs j JOIN episodes e ON e.id = j.episode_id`
+	args := []any{}
+	if episodeID > 0 {
+		q += ` WHERE j.episode_id = ?`
+		args = append(args, episodeID)
+	}
+	q += ` ORDER BY j.id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Job{}
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, nil
+}
+
+func (s *Service) EventsAfter(ctx context.Context, id, afterSeq int64, limit int) ([]Event, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT seq, ts, type, payload FROM job_events WHERE job_id = ? AND seq > ? ORDER BY seq LIMIT ?`, id, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Event{}
+	for rows.Next() {
+		var e Event
+		var p string
+		rows.Scan(&e.Seq, &e.TS, &e.Type, &p)
+		e.Payload = json.RawMessage(p)
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// Enqueue starts produce, revise or final for an episode after checking its stage.
+func (s *Service) Enqueue(ctx context.Context, e episode.Episode, kind string, promptID *int64, actor string) (Job, error) {
+	var active int
+	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE episode_id = ? AND status IN ('queued','running')`, e.ID).Scan(&active)
+	if active > 0 {
+		return Job{}, ErrBusy
+	}
+	d, err := s.Episodes.Detail(ctx, e.ID)
+	if err != nil {
+		return Job{}, err
+	}
+	var next string
+	switch kind {
+	case "produce":
+		if e.Stage != "handoff" && !(e.Stage == "production" && e.NeedsAttention) {
+			return Job{}, fmt.Errorf("%w: produksi hanya dari tahap handoff (sekarang %s)", ErrBadStage, e.Stage)
+		}
+		if len(e.MissingHandoff) > 0 {
+			return Job{}, fmt.Errorf("handoff belum lengkap: %s", strings.Join(e.MissingHandoff, ", "))
+		}
+		next, promptID = nextReview(d.Revisions), nil
+	case "revise":
+		if e.Stage != "review" && !(e.Stage == "production" && e.NeedsAttention) {
+			return Job{}, fmt.Errorf("%w: revisi hanya dari tahap review (sekarang %s)", ErrBadStage, e.Stage)
+		}
+		if promptID == nil {
+			return Job{}, errors.New("revisi butuh prompt")
+		}
+		var st string
+		if err := s.DB.QueryRowContext(ctx, `SELECT status FROM revision_prompts WHERE id = ? AND episode_id = ?`, *promptID, e.ID).Scan(&st); err != nil {
+			return Job{}, errors.New("prompt revisi tidak ditemukan")
+		}
+		if st == "discarded" {
+			return Job{}, errors.New("prompt ini sudah dibuang")
+		}
+		next = nextReview(d.Revisions)
+	case "final":
+		if e.Stage != "review" && !(e.Stage == "final_render" && e.NeedsAttention) {
+			return Job{}, fmt.Errorf("%w: render final hanya dari tahap review (sekarang %s)", ErrBadStage, e.Stage)
+		}
+		if episode.LatestReview(d.Revisions) == "" {
+			return Job{}, errors.New("belum ada preview yang di-review")
+		}
+		next, promptID = "final", nil
+	default:
+		return Job{}, fmt.Errorf("jenis job %q tidak dikenal", kind)
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO jobs (episode_id, kind, prompt_id, revision_label, requested_by) VALUES (?, ?, ?, ?, ?)`,
+		e.ID, kind, promptID, next, actor)
+	if err != nil {
+		return Job{}, err
+	}
+	id, _ := res.LastInsertId()
+	stage := map[string]string{"produce": "production", "revise": "production", "final": "final_render"}[kind]
+	if _, err := tx.ExecContext(ctx, `UPDATE episodes SET stage = ?, needs_attention = 0, attention_reason = NULL, updated_at = ? WHERE id = ?`, stage, now(), e.ID); err != nil {
+		return Job{}, err
+	}
+	if promptID != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE revision_prompts SET status = 'queued' WHERE id = ?`, *promptID); err != nil {
+			return Job{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Job{}, err
+	}
+	s.Episodes.Log(ctx, &e.ID, actor, "job.queued", map[string]any{"job_id": id, "kind": kind, "revision": next})
+	j, err := s.Get(ctx, id)
+	s.Events.Publish("job.updated", j)
+	return j, err
+}
+
+func nextReview(revs []episode.Revision) string {
+	n := 0
+	for _, r := range revs {
+		if r.Kind == "review" && len(r.Label) == 5 {
+			var x int
+			fmt.Sscanf(r.Label[1:], "%d", &x)
+			if x > n {
+				n = x
+			}
+		}
+	}
+	return fmt.Sprintf("r%04d", n+1)
+}
+
+// Next claims the oldest queued job when nothing else is running.
+func (s *Service) Next(ctx context.Context, workerID string) (*Claim, error) {
+	var running int
+	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'running'`).Scan(&running)
+	if running > 0 {
+		return nil, nil
+	}
+	var id int64
+	err := s.DB.QueryRowContext(ctx, `UPDATE jobs SET status = 'running', worker_id = ?, started_at = ?, heartbeat_at = ?
+		WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1) AND status = 'queued' RETURNING id`,
+		workerID, now(), now()).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	c, err := s.buildClaim(ctx, j)
+	if err != nil {
+		s.Finish(ctx, id, FinishInput{Status: "failed", Reason: "gagal menyiapkan job: " + err.Error()})
+		return nil, err
+	}
+	s.Events.Publish("job.updated", j)
+	s.Episodes.Log(ctx, &j.EpisodeID, "codex", "job.started", map[string]any{"job_id": id, "kind": j.Kind})
+	return c, nil
+}
+
+func (s *Service) buildClaim(ctx context.Context, j Job) (*Claim, error) {
+	e, err := s.Episodes.GetByID(ctx, j.EpisodeID)
+	if err != nil {
+		return nil, err
+	}
+	var workdir sql.NullString
+	var root string
+	if err := s.DB.QueryRowContext(ctx, `SELECT c.root_path, c.workdir FROM channels c JOIN episodes e ON e.channel_id = c.id WHERE e.id = ?`, e.ID).Scan(&root, &workdir); err != nil {
+		return nil, err
+	}
+	wd := root
+	if workdir.Valid && workdir.String != "" {
+		wd = workdir.String
+	}
+	// Relative to Codex's working directory, so it is the same path on the
+	// host (~/Contents) and in the container (/content).
+	relToWork, err := filepath.Rel(filepath.FromSlash(wd), filepath.FromSlash(e.Dir))
+	if err != nil {
+		return nil, err
+	}
+	relToWork = filepath.ToSlash(relToWork)
+	c := &Claim{Job: j, EpisodeDir: e.Dir, Workdir: wd, OutputSchema: OutputSchema, TimeoutMinutes: 90}
+	var body string
+	switch j.Kind {
+	case "produce":
+		b, err := os.ReadFile(filepath.Join(s.Episodes.Abs(e), "handoff", "CODEX_PROMPT.md"))
+		if err != nil {
+			return nil, fmt.Errorf("baca CODEX_PROMPT.md: %w", err)
+		}
+		body = string(b)
+	case "revise":
+		if j.PromptID == nil {
+			return nil, errors.New("job revisi tanpa prompt")
+		}
+		if err := s.DB.QueryRowContext(ctx, `SELECT body FROM revision_prompts WHERE id = ?`, *j.PromptID).Scan(&body); err != nil {
+			return nil, err
+		}
+		s.DB.QueryRowContext(ctx, `SELECT COALESCE(codex_session,'') FROM jobs WHERE episode_id = ? AND kind IN ('produce','revise')
+			AND status = 'succeeded' AND codex_session IS NOT NULL ORDER BY id DESC LIMIT 1`, e.ID).Scan(&c.ResumeSession)
+		os.MkdirAll(filepath.Join(s.Episodes.Abs(e), "revisions"), 0o755)
+		os.WriteFile(filepath.Join(s.Episodes.Abs(e), "revisions", j.Revision+".prompt.md"), []byte(body), 0o644)
+	case "final":
+		body = fmt.Sprintf("Render the final master for %s from the approved preview %s at full quality (1080x1920). "+
+			"Keep the edit, narration, captions and timing exactly as approved; only raise the export quality.", e.Code, s.latestReview(ctx, e.ID))
+		s.DB.QueryRowContext(ctx, `SELECT COALESCE(codex_session,'') FROM jobs WHERE episode_id = ? AND status = 'succeeded'
+			AND codex_session IS NOT NULL ORDER BY id DESC LIMIT 1`, e.ID).Scan(&c.ResumeSession)
+	}
+	c.Prompt = strings.TrimSpace(body) + "\n\n" + contractFooter(e, relToWork, j)
+	return c, nil
+}
+
+func (s *Service) latestReview(ctx context.Context, episodeID int64) string {
+	var l string
+	s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(label),'') FROM revisions WHERE episode_id = ? AND kind = 'review'`, episodeID).Scan(&l)
+	return l
+}
+
+// AppendEvents stores worker output and returns whether cancel was requested.
+func (s *Service) AppendEvents(ctx context.Context, id int64, evs []Event) (bool, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var status string
+	var cancel bool
+	var episodeID int64
+	if err := tx.QueryRowContext(ctx, `SELECT status, cancel_requested, episode_id FROM jobs WHERE id = ?`, id).Scan(&status, &cancel, &episodeID); err != nil {
+		return false, err
+	}
+	if status != "running" {
+		return true, nil // tell the worker to stop: the job is no longer running
+	}
+	var seq int64
+	tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM job_events WHERE job_id = ?`, id).Scan(&seq)
+	for i := range evs {
+		seq++
+		evs[i].Seq = seq
+		if evs[i].Type != "log" && evs[i].Type != "progress" && evs[i].Type != "status" {
+			evs[i].Type = "log"
+		}
+		if len(evs[i].Payload) == 0 || !json.Valid(evs[i].Payload) {
+			evs[i].Payload = json.RawMessage(`{}`)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO job_events (job_id, seq, type, payload) VALUES (?, ?, ?, ?)`, id, seq, evs[i].Type, string(evs[i].Payload)); err != nil {
+			return false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET heartbeat_at = ? WHERE id = ?`, now(), id); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	for _, ev := range evs {
+		s.Events.Publish("job.event", map[string]any{"job_id": id, "episode_id": episodeID, "seq": ev.Seq, "type": ev.Type, "payload": ev.Payload})
+	}
+	return cancel, nil
+}
+
+type FinishInput struct {
+	Status       string `json:"status"` // ok, needs_approval, blocked, failed, cancelled
+	Reason       string `json:"reason"`
+	Summary      string `json:"summary"` // raw final message (JSON per OutputSchema)
+	ExitCode     *int   `json:"exit_code"`
+	CodexSession string `json:"codex_session"`
+}
+
+// Finish records the outcome, re-indexes the episode and sets what the owner
+// has to do next.
+func (s *Service) Finish(ctx context.Context, id int64, in FinishInput) error {
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if j.Status != "running" && j.Status != "queued" {
+		return nil // already finished (e.g. reaped)
+	}
+	status := map[string]string{"ok": "succeeded", "needs_approval": "needs_attention", "blocked": "needs_attention", "cancelled": "cancelled"}[in.Status]
+	if status == "" {
+		status = "failed"
+	}
+	reason := strings.TrimSpace(in.Reason)
+	if _, err := s.DB.ExecContext(ctx, `UPDATE jobs SET status = ?, attention_reason = ?, finished_at = ?, exit_code = ?, summary = ?, codex_session = NULLIF(?, '') WHERE id = ?`,
+		status, reason, now(), in.ExitCode, in.Summary, in.CodexSession, id); err != nil {
+		return err
+	}
+	if err := s.Episodes.Scan(ctx, j.EpisodeID); err != nil {
+		reason = strings.TrimSpace(reason + " (scan gagal: " + err.Error() + ")")
+	}
+	e, err := s.Episodes.GetByID(ctx, j.EpisodeID)
+	if err != nil {
+		return err
+	}
+	revert := map[string]string{"produce": "handoff", "revise": "review", "final": "review"}[j.Kind]
+	switch status {
+	case "succeeded":
+		if j.PromptID != nil {
+			s.DB.ExecContext(ctx, `UPDATE revision_prompts SET status = 'run' WHERE id = ?`, *j.PromptID)
+		}
+		s.applyChecks(ctx, e.ID, j.Revision, in.Summary)
+		if j.Kind == "final" {
+			if e.Stage != "final" && e.Stage != "distribution" && e.Stage != "published" {
+				s.Episodes.SetAttention(ctx, e.ID, true, "Codex selesai tapi video final tidak ditemukan di final/")
+			} else {
+				s.Episodes.SetAttention(ctx, e.ID, false, "")
+			}
+		} else if e.Stage == "review" && s.latestReview(ctx, e.ID) == j.Revision {
+			s.Episodes.SetAttention(ctx, e.ID, true, "Preview "+j.Revision+" siap di-review")
+		} else {
+			s.Episodes.SetAttention(ctx, e.ID, true, "Codex selesai tapi video preview tidak ditemukan di review/"+j.Revision+"/")
+		}
+	case "cancelled":
+		if revert == "review" && s.latestReview(ctx, e.ID) == "" {
+			revert = "handoff"
+		}
+		s.Episodes.SetStage(ctx, e.ID, revert)
+		if j.PromptID != nil {
+			s.DB.ExecContext(ctx, `UPDATE revision_prompts SET status = 'draft' WHERE id = ?`, *j.PromptID)
+		}
+		s.Episodes.SetAttention(ctx, e.ID, false, "")
+	default:
+		if reason == "" {
+			reason = "Codex berhenti tanpa alasan (exit " + exitStr(in.ExitCode) + ")"
+		}
+		label := map[string]string{"needs_attention": "Codex butuh lo: ", "failed": "Job gagal: "}[status]
+		s.Episodes.SetAttention(ctx, e.ID, true, label+reason)
+	}
+	s.Episodes.Log(ctx, &e.ID, "codex", "job."+status, map[string]any{"job_id": id, "kind": j.Kind, "reason": reason})
+	j, _ = s.Get(ctx, id)
+	s.Events.Publish("job.updated", j)
+	return nil
+}
+
+func exitStr(c *int) string {
+	if c == nil {
+		return "?"
+	}
+	return fmt.Sprint(*c)
+}
+
+// applyChecks copies fact_check/technical/licensing from Codex's final message.
+func (s *Service) applyChecks(ctx context.Context, episodeID int64, label, summary string) {
+	var st Status
+	if json.Unmarshal([]byte(summary), &st) != nil {
+		return
+	}
+	norm := func(v string) string {
+		if v == "pass" || v == "fail" {
+			return v
+		}
+		return "unknown"
+	}
+	s.DB.ExecContext(ctx, `UPDATE revisions SET fact_check = ?, technical = ?, licensing = ? WHERE episode_id = ? AND label = ?`,
+		norm(st.Checks.FactCheck), norm(st.Checks.Technical), norm(st.Checks.Licensing), episodeID, label)
+}
+
+// Cancel stops a queued job now, or asks the worker to stop a running one.
+func (s *Service) Cancel(ctx context.Context, id int64, actor string) error {
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	switch j.Status {
+	case "queued":
+		return s.Finish(ctx, id, FinishInput{Status: "cancelled", Reason: "dibatalkan oleh " + actor})
+	case "running":
+		_, err := s.DB.ExecContext(ctx, `UPDATE jobs SET cancel_requested = 1 WHERE id = ?`, id)
+		s.Episodes.Log(ctx, &j.EpisodeID, actor, "job.cancel_requested", map[string]any{"job_id": id})
+		j.CancelRequested = true
+		s.Events.Publish("job.updated", j)
+		return err
+	}
+	return errors.New("job sudah selesai")
+}
+
+// Retry queues the same kind of work again after a failure.
+func (s *Service) Retry(ctx context.Context, id int64, actor string) (Job, error) {
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return Job{}, err
+	}
+	if j.Status != "failed" && j.Status != "needs_attention" {
+		return Job{}, errors.New("hanya job yang gagal atau butuh tindakan yang bisa diulang")
+	}
+	e, err := s.Episodes.GetByID(ctx, j.EpisodeID)
+	if err != nil {
+		return Job{}, err
+	}
+	if j.PromptID != nil {
+		s.DB.ExecContext(ctx, `UPDATE revision_prompts SET status = 'draft' WHERE id = ?`, *j.PromptID)
+	}
+	return s.Enqueue(ctx, e, j.Kind, j.PromptID, actor)
+}
+
+// ReapStale fails running jobs whose worker stopped sending heartbeats.
+func (s *Service) ReapStale(ctx context.Context, after time.Duration) {
+	cut := time.Now().UTC().Add(-after).Format("2006-01-02T15:04:05.000Z")
+	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM jobs WHERE status = 'running' AND COALESCE(heartbeat_at, started_at) < ?`, cut)
+	if err != nil {
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		rows.Scan(&id)
+		ids = append(ids, id)
+	}
+	rows.Close()
+	for _, id := range ids {
+		s.Finish(ctx, id, FinishInput{Status: "failed", Reason: fmt.Sprintf("worker tidak mengirim kabar selama %s (mati atau restart?)", after)})
+	}
+}

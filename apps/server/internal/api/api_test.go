@@ -168,3 +168,27 @@ func TestMigrationsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+func TestBackup(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	dir := t.TempDir()
+	out, err := db.Backup(ctx, d, dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := db.Open(ctx, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	b.QueryRow(`SELECT COUNT(*) FROM channels`).Scan(&n)
+	b.Close()
+	if n != 2 {
+		t.Fatalf("channels in backup = %d", n)
+	}
+}

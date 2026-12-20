@@ -24,6 +24,11 @@ import (
 	"github.com/falahlaz/shorts-studio/apps/server/internal/auth"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/config"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/db"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/events"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/jobs"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/media"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/review"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/mcpserver"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/web"
 )
@@ -78,13 +83,21 @@ func serve() error {
 	defer database.Close()
 
 	store := &auth.Store{DB: database, TTL: cfg.SessionTTL}
-	srv := &api.Server{Cfg: cfg, DB: database, Auth: store, Limiter: auth.NewLoginLimiter(8, 15*time.Minute), Web: web.FS(), Version: version}
+	broker := events.NewBroker()
+	eps := &episode.Service{DB: database, ContentRoot: cfg.ContentRoot, Events: broker}
+	jobSvc := &jobs.Service{DB: database, Episodes: eps, Events: broker}
+	rev := &review.Service{DB: database, Episodes: eps}
+	srv := &api.Server{Cfg: cfg, DB: database, Auth: store, Limiter: auth.NewLoginLimiter(8, 15*time.Minute), Web: web.FS(), Version: version,
+		Episodes: eps, Jobs: jobSvc, Review: rev, Events: broker, Media: &media.Service{CacheDir: cfg.CacheDir()}}
+	if cfg.WorkerToken == "" {
+		slog.Warn("STUDIO_WORKER_TOKEN not set; Codex worker API disabled")
+	}
 	mux := http.NewServeMux()
 	srv.Routes(mux)
 	if cfg.MCPToken != "" {
 		if err := mcpserver.Mount(mux, mcpserver.Options{
 			Token: cfg.MCPToken, PublicURL: cfg.PublicURL, PublicHost: cfg.PublicHost(),
-			SandboxDir: filepath.Join(cfg.DataDir, "mcp-sandbox"), DebugLog: filepath.Join(cfg.LogDir(), "mcp-debug.log"),
+			DebugLog: filepath.Join(cfg.LogDir(), "mcp-debug.log"), Episodes: eps, Review: rev,
 		}); err != nil {
 			return err
 		}
@@ -101,6 +114,33 @@ func serve() error {
 				return
 			case <-t.C:
 				store.PurgeExpired(ctx)
+				// One backup per day: the file name is the date, so hourly
+				// runs only refresh today's copy.
+				if out, err := db.Backup(ctx, database, filepath.Join(cfg.DataDir, "backups"), 14); err != nil {
+					slog.Warn("backup", "err", err)
+				} else {
+					slog.Debug("backup", "file", out)
+				}
+			}
+		}
+	}()
+	// Folders change outside the app (Codex, manual edits): re-index them,
+	// and fail jobs whose worker went silent.
+	go func() {
+		if err := eps.ScanAll(ctx); err != nil {
+			slog.Warn("scan", "err", err)
+		}
+		t := time.NewTicker(2 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := eps.ScanAll(ctx); err != nil {
+					slog.Warn("scan", "err", err)
+				}
+				jobSvc.ReapStale(ctx, 10*time.Minute)
 			}
 		}
 	}()

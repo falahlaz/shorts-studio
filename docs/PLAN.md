@@ -225,6 +225,8 @@ Publisher cuma bisa akses `/upload` dan endpoint download untuk episode berstatu
 
 Tiap fase selesai dengan hasil yang bisa dicoba. Fase 0 adalah go/no-go untuk desain MCP.
 
+**Status (20 Des 2026):** Fase 0–6 sudah dibangun dan diuji end-to-end dengan Codex palsu (MCP → produksi → review → revisi via resume → final → distribusi → tayang). Yang masih menunggu uji nyata: (1) connector MCP dari aplikasi ChatGPT/Codex lo, (2) satu run Codex beneran untuk EP020, (3) GitHub repo + CI. Beda dari rencana: halaman antrean ada di `/jobs`; impor episode lama lewat tombol di Pengaturan (bukan CLI); `STUDIO_STATUS.json` diganti pesan akhir Codex yang divalidasi `--output-schema`.
+
 ### Fase 0: Spike (validasi risiko)
 - **Langkah 0 (lo, 2 menit):** di ChatGPT → Settings → Apps & Connectors (atau Plugins) → Advanced, cek ada **Developer mode** / opsi **tambah custom MCP server** atau nggak. Ini nentuin jalur MCP atau Custom GPT Actions.
 - Server Go minimal dengan `/mcp` (2 tool: `create_episode`, `save_handoff_file`) + auth.
@@ -246,7 +248,7 @@ Tiap fase selesai dengan hasil yang bisa dicoba. Fase 0 adalah go/no-go untuk de
 - Semua tool MCP (bagian 7), upload link, validasi file wajib.
 - Scanner folder episode + index `files` / `revisions`.
 - Halaman Beranda (grid + tab tahap) dan Detail episode.
-- **Selesai kalau:** satu sesi ChatGPT nyata bikin EP019 lengkap (naskah, storyboard, thumbnail, caption) dan semuanya kelihatan di web.
+- **Selesai kalau:** satu sesi ChatGPT nyata bikin EP020 lengkap (naskah, storyboard, thumbnail, caption) dan semuanya kelihatan di web.
 
 ### Fase 3: Runner Codex
 - Tabel jobs, API internal, worker host, SSE, kartu Codex live, halaman `/queue`.

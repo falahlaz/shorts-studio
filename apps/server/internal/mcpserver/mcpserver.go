@@ -1,57 +1,45 @@
 // Package mcpserver exposes Shorts Studio tools to ChatGPT over MCP.
 //
-// Phase 0/1: the tools write to a sandbox folder (SandboxDir) so connection
-// tests never touch real episodes. Phase 2 replaces the store with the real
-// episode service.
+// Tools can create episodes and write into an episode's handoff/ and publish/
+// folders, read review material and propose revision prompts. They can never
+// start Codex: only the owner can, from the web app.
 package mcpserver
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/review"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type Options struct {
 	Token      string // shared secret: "Authorization: Bearer <token>" or /mcp/<token>
-	PublicURL  string // used to build upload links
+	PublicURL  string // used to build upload and file links
 	PublicHost string // allowed Host header besides loopback
-	SandboxDir string // where test episodes are written
 	DebugLog   string // JSONL of MCP request/response bodies; empty disables
+	Episodes   *episode.Service
+	Review     *review.Service
 }
 
-var (
-	slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
-	codeRe = regexp.MustCompile(`^SPIKE\d{3}$`)
-	fileRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(md|txt|json|png|jpg|jpeg|webp|zip)$`)
-)
-
-// Mount registers /mcp, /mcp/{secret} and /upload/{id} on mux.
+// Mount registers /mcp and /mcp/{secret} on mux.
 func Mount(mux *http.ServeMux, o Options) error {
 	if len(o.Token) < 24 {
 		return errors.New("mcp token missing or too short")
 	}
-	if err := os.MkdirAll(filepath.Join(o.SandboxDir, "episodes"), 0o755); err != nil {
-		return err
-	}
-	st := &store{dir: o.SandboxDir, uploads: map[string]uploadLink{}}
-	srv := newServer(st, o)
+	srv := newServer(o)
 	// OpenAI's client speaks MCP 2026-07-28, which the SDK serves only in
 	// stateless mode. The SDK's localhost DNS-rebinding guard rejects the
 	// tunnel's public Host, so allowHosts replaces it with an allowlist.
@@ -60,256 +48,250 @@ func Mount(mux *http.ServeMux, o Options) error {
 	h2 := allowHosts(o.PublicHost, debugLog(o.DebugLog, h))
 	mux.Handle("/mcp", requireBearer(o.Token, h2))
 	mux.Handle("/mcp/{secret}", requireSecretPath(o.Token, h2))
-	mux.HandleFunc("PUT /upload/{id}", st.handleUpload)
-	mux.HandleFunc("POST /upload/{id}", st.handleUpload)
 	return nil
+}
+
+const instructions = `Shorts Studio stores YouTube Shorts productions on the studio server.
+Creative flow: create_episode → save_handoff_file for each text file (CODEX_PROMPT.md, script_locked.txt, script_tts.txt, shot_directions.md, narration_direction.md, acceptance_criteria.md, audio_subtitles.md, voice_config.json) → save_image or request_upload_link for storyboard.png and thumbnail.png → save_publish_package for youtube, tiktok and facebook → mark_handoff_ready.
+Revision flow: get_review shows the owner's timestamped notes and Codex's reports for the latest preview; write a precise Codex revision prompt and store it with submit_revision_prompt. The owner starts Codex from the web app.`
+
+type ref struct {
+	Code    string `json:"code" jsonschema:"episode code, e.g. EP020"`
+	Channel string `json:"channel,omitempty" jsonschema:"channel slug; default randomly-logical"`
 }
 
 type pingIn struct {
 	Note string `json:"note,omitempty" jsonschema:"optional text to echo back"`
 }
-type listIn struct{}
-type createEpisodeIn struct {
-	Title    string `json:"title" jsonschema:"episode title"`
-	Slug     string `json:"slug" jsonschema:"lowercase slug, letters digits and dashes"`
-	Language string `json:"language,omitempty" jsonschema:"id or en"`
+type listIn struct {
+	Channel string `json:"channel,omitempty" jsonschema:"channel slug; default all channels"`
+	Stage   string `json:"stage,omitempty" jsonschema:"handoff, production, review, final_render, final, distribution or published"`
+	Query   string `json:"query,omitempty" jsonschema:"case-insensitive text matched against title, slug and topic keys"`
+}
+type createIn struct {
+	Channel   string   `json:"channel,omitempty" jsonschema:"channel slug; default randomly-logical"`
+	Code      string   `json:"code,omitempty" jsonschema:"optional explicit code like EP020; omit to get the next free code"`
+	Title     string   `json:"title" jsonschema:"episode title"`
+	Slug      string   `json:"slug" jsonschema:"lowercase slug with dashes, e.g. gue-buka-kulkas-tengah-malam"`
+	Language  string   `json:"language,omitempty" jsonschema:"id or en"`
+	TopicKeys []string `json:"topic_keys,omitempty" jsonschema:"short keys used to detect duplicate topics"`
 }
 type saveFileIn struct {
-	Code     string `json:"code" jsonschema:"episode code returned by create_episode, e.g. SPIKE001"`
-	Filename string `json:"filename" jsonschema:"file name such as script_locked.txt or CODEX_PROMPT.md"`
+	ref
+	Filename string `json:"filename" jsonschema:"file name such as script_locked.txt or CODEX_PROMPT.md (.md, .txt, .json)"`
 	Content  string `json:"content" jsonschema:"full text content of the file"`
 }
 type saveImageIn struct {
-	Code     string `json:"code" jsonschema:"episode code"`
-	Filename string `json:"filename" jsonschema:"image file name ending in .png, .jpg or .webp"`
-	Base64   string `json:"base64" jsonschema:"image bytes encoded as base64 (no data: prefix)"`
+	ref
+	Filename string `json:"filename" jsonschema:"storyboard.png, thumbnail.png or another .png/.jpg/.webp name; thumbnail.* goes to publish/"`
+	Base64   string `json:"base64" jsonschema:"image bytes encoded as base64 (a data: URL prefix is accepted)"`
 }
 type uploadLinkIn struct {
-	Code     string `json:"code" jsonschema:"episode code"`
-	Filename string `json:"filename" jsonschema:"file name to store, e.g. storyboard.png or thumbnail.png"`
+	ref
+	Filename string `json:"filename" jsonschema:"file name to store, e.g. storyboard.png, thumbnail.png or rig.zip"`
+}
+type publishIn struct {
+	ref
+	Platform    string `json:"platform" jsonschema:"youtube, tiktok or facebook"`
+	Title       string `json:"title" jsonschema:"post title (for TikTok/Facebook the first line of the caption)"`
+	Description string `json:"description" jsonschema:"description or caption body"`
+	Hashtags    string `json:"hashtags,omitempty" jsonschema:"space-separated hashtags"`
+}
+type reviewIn struct {
+	ref
+	Revision string `json:"revision,omitempty" jsonschema:"revision label like r0001; default the latest"`
+}
+type revisionPromptIn struct {
+	ref
+	Prompt string `json:"prompt" jsonschema:"the complete Codex revision prompt"`
 }
 
-func newServer(st *store, o Options) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "shorts-studio", Version: "0.1.0"}, &mcp.ServerOptions{
-		Instructions: "Shorts Studio (test mode). Use create_episode then save_handoff_file to store a production handoff on the studio server.",
-	})
+func newServer(o Options) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "shorts-studio", Version: "1.0.0"}, &mcp.ServerOptions{Instructions: instructions})
 	ro := &mcp.ToolAnnotations{ReadOnlyHint: true}
+	eps := o.Episodes
+
+	find := func(ctx context.Context, r ref) (episode.Episode, error) { return eps.Find(ctx, r.Channel, r.Code) }
 
 	mcp.AddTool(s, &mcp.Tool{Name: "ping", Description: "Check the connection to the Shorts Studio server.", Annotations: ro},
 		func(ctx context.Context, req *mcp.CallToolRequest, in pingIn) (*mcp.CallToolResult, any, error) {
-			st.event("ping", map[string]any{"note": in.Note, "client": clientName(req)})
-			return text(fmt.Sprintf("pong from shorts-studio at %s; client=%s; note=%q", time.Now().Format(time.RFC3339), clientName(req), in.Note)), nil, nil
+			return text(fmt.Sprintf("pong from shorts-studio at %s; note=%q", time.Now().Format(time.RFC3339), in.Note)), nil, nil
 		})
-	mcp.AddTool(s, &mcp.Tool{Name: "list_episodes", Description: "List test episodes stored on the server.", Annotations: ro},
-		func(ctx context.Context, req *mcp.CallToolRequest, _ listIn) (*mcp.CallToolResult, any, error) {
-			b, _ := json.MarshalIndent(st.list(), "", "  ")
-			return text(string(b)), nil, nil
-		})
-	mcp.AddTool(s, &mcp.Tool{Name: "create_episode", Description: "Create a new test episode folder on the studio server and return its code."},
-		func(ctx context.Context, req *mcp.CallToolRequest, in createEpisodeIn) (*mcp.CallToolResult, any, error) {
-			code, err := st.create(in)
+
+	mcp.AddTool(s, &mcp.Tool{Name: "list_episodes", Description: "List episodes with code, title, stage, topic keys and missing handoff files. Use it to pick the next code and to avoid duplicate topics.", Annotations: ro},
+		func(ctx context.Context, req *mcp.CallToolRequest, in listIn) (*mcp.CallToolResult, any, error) {
+			list, err := eps.List(ctx, episode.ListFilter{Channel: in.Channel, Stage: in.Stage})
 			if err != nil {
 				return nil, nil, err
 			}
-			st.event("create_episode", map[string]any{"code": code, "title": in.Title, "client": clientName(req)})
-			return text("created " + code), nil, nil
-		})
-	mcp.AddTool(s, &mcp.Tool{Name: "save_handoff_file", Description: "Save one text file (markdown, txt or json) into the episode handoff folder."},
-		func(ctx context.Context, req *mcp.CallToolRequest, in saveFileIn) (*mcp.CallToolResult, any, error) {
-			ext := strings.ToLower(filepath.Ext(in.Filename))
-			if ext != ".md" && ext != ".txt" && ext != ".json" {
-				return nil, nil, errors.New("save_handoff_file only accepts .md, .txt or .json; use save_image or request_upload_link for images")
+			q := strings.ToLower(strings.TrimSpace(in.Query))
+			type row struct {
+				Code, Channel, Title, Slug, Stage string
+				TopicKeys, MissingHandoff         []string
 			}
+			out := []row{}
+			for _, e := range list {
+				hay := strings.ToLower(e.Title + " " + e.Slug + " " + strings.Join(e.TopicKeys, " "))
+				if q != "" && !strings.Contains(hay, q) {
+					continue
+				}
+				out = append(out, row{e.Code, e.Channel, e.Title, e.Slug, e.Stage, e.TopicKeys, e.MissingHandoff})
+			}
+			return jsonText(out), nil, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "get_episode", Description: "Get one episode: stage, files, revisions and publish packages.", Annotations: ro},
+		func(ctx context.Context, req *mcp.CallToolRequest, in ref) (*mcp.CallToolResult, any, error) {
+			e, err := find(ctx, in)
+			if err != nil {
+				return nil, nil, err
+			}
+			d, err := eps.Detail(ctx, e.ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			d.Activity = nil
+			return jsonText(d), nil, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "create_episode", Description: "Create a new episode folder on the studio server. Returns its code (next free EPnnn unless code is given)."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, any, error) {
+			e, err := eps.Create(ctx, episode.CreateInput{Channel: in.Channel, Code: in.Code, Title: in.Title, Slug: in.Slug, Language: in.Language, TopicKeys: in.TopicKeys}, "chatgpt")
+			if err != nil {
+				return nil, nil, err
+			}
+			return text(fmt.Sprintf("Created %s (%s) in %s. Next: save the handoff files, images and publish packages, then mark_handoff_ready.", e.Code, e.Title, e.ChannelName)), nil, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "save_handoff_file", Description: "Save one text file (.md, .txt or .json) into the episode's handoff folder. Overwrites a file with the same name."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in saveFileIn) (*mcp.CallToolResult, any, error) {
 			if len(in.Content) > 1<<20 {
 				return nil, nil, errors.New("content larger than 1 MB")
 			}
-			p, err := st.write(in.Code, in.Filename, []byte(in.Content))
+			e, err := find(ctx, in.ref)
 			if err != nil {
 				return nil, nil, err
 			}
-			st.event("save_handoff_file", map[string]any{"path": p, "bytes": len(in.Content), "client": clientName(req)})
-			return text(fmt.Sprintf("saved %s (%d bytes)", p, len(in.Content))), nil, nil
+			rel, err := eps.WriteFile(ctx, e, "handoff", in.Filename, []byte(in.Content), episode.TextExts, "chatgpt")
+			if err != nil {
+				return nil, nil, err
+			}
+			return text(fmt.Sprintf("Saved %s/%s (%d bytes).%s", e.Code, rel, len(in.Content), missingNote(ctx, eps, e.ID))), nil, nil
 		})
-	mcp.AddTool(s, &mcp.Tool{Name: "save_image", Description: "Save an image (storyboard or thumbnail) sent as base64 into the episode handoff folder."},
+
+	mcp.AddTool(s, &mcp.Tool{Name: "save_image", Description: "Save an image sent as base64. storyboard.png goes to handoff/, thumbnail.png to publish/. For large files use request_upload_link."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in saveImageIn) (*mcp.CallToolResult, any, error) {
-			raw := in.Base64
+			raw := strings.TrimSpace(in.Base64)
 			if i := strings.Index(raw, ","); strings.HasPrefix(raw, "data:") && i > 0 {
 				raw = raw[i+1:]
 			}
-			b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+			b, err := base64.StdEncoding.DecodeString(raw)
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid base64: %w", err)
 			}
 			if len(b) > 20<<20 {
-				return nil, nil, errors.New("image larger than 20 MB")
+				return nil, nil, errors.New("image larger than 20 MB; use request_upload_link")
 			}
-			p, err := st.write(in.Code, in.Filename, b)
+			if ct := http.DetectContentType(b); !strings.HasPrefix(ct, "image/") {
+				return nil, nil, fmt.Errorf("data is %s, not an image", ct)
+			}
+			e, err := find(ctx, in.ref)
 			if err != nil {
 				return nil, nil, err
 			}
-			st.event("save_image", map[string]any{"path": p, "bytes": len(b), "client": clientName(req)})
-			return text(fmt.Sprintf("saved %s (%d bytes, type %s)", p, len(b), http.DetectContentType(b))), nil, nil
-		})
-	mcp.AddTool(s, &mcp.Tool{Name: "request_upload_link", Description: "Get a one-time URL (valid 30 minutes) to upload a large file such as an image or ZIP with HTTP PUT or POST."},
-		func(ctx context.Context, req *mcp.CallToolRequest, in uploadLinkIn) (*mcp.CallToolResult, any, error) {
-			if _, err := st.episodeDir(in.Code); err != nil {
+			rel, err := eps.WriteFile(ctx, e, episode.AreaFor(in.Filename), in.Filename, b, episode.ImageExts, "chatgpt")
+			if err != nil {
 				return nil, nil, err
 			}
-			if !fileRe.MatchString(in.Filename) {
-				return nil, nil, errors.New("invalid filename")
-			}
-			id := randHex(16)
-			st.mu.Lock()
-			st.uploads[id] = uploadLink{code: in.Code, filename: in.Filename, expires: time.Now().Add(30 * time.Minute)}
-			st.mu.Unlock()
-			url := o.PublicURL + "/upload/" + id
-			st.event("request_upload_link", map[string]any{"code": in.Code, "filename": in.Filename, "client": clientName(req)})
-			return text(fmt.Sprintf("Upload the file body with: curl -X PUT --data-binary @%s %s", in.Filename, url)), nil, nil
+			return text(fmt.Sprintf("Saved %s/%s (%d bytes).", e.Code, rel, len(b))), nil, nil
 		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "request_upload_link", Description: "Get a one-time URL (valid 30 minutes) to upload a file with HTTP PUT (raw body) or POST (multipart field 'file'). Use for images or ZIPs too large for save_image."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in uploadLinkIn) (*mcp.CallToolResult, any, error) {
+			e, err := find(ctx, in.ref)
+			if err != nil {
+				return nil, nil, err
+			}
+			token, err := eps.CreateUploadLink(ctx, e, in.Filename, 30*time.Minute)
+			if err != nil {
+				return nil, nil, err
+			}
+			url := o.PublicURL + "/upload/" + token
+			return text(fmt.Sprintf("Upload URL (one use, 30 min): %s\nExample: curl -X PUT --data-binary @%s %s\nThe owner can also open the URL in a browser to pick the file.", url, in.Filename, url)), nil, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "save_publish_package", Description: "Save the title, description/caption and hashtags for one platform (youtube, tiktok or facebook)."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in publishIn) (*mcp.CallToolResult, any, error) {
+			e, err := find(ctx, in.ref)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := eps.SavePublish(ctx, e, episode.PublishPackage{Platform: in.Platform, Title: in.Title, Description: in.Description, Hashtags: in.Hashtags}, "chatgpt"); err != nil {
+				return nil, nil, err
+			}
+			return text(fmt.Sprintf("Saved %s publish package for %s.", in.Platform, e.Code)), nil, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "mark_handoff_ready", Description: "Tell the owner the creative handoff is complete. Returns required files that are still missing."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in ref) (*mcp.CallToolResult, any, error) {
+			e, err := find(ctx, in)
+			if err != nil {
+				return nil, nil, err
+			}
+			missing, err := eps.MarkHandoffReady(ctx, e, "chatgpt")
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(missing) > 0 {
+				return text(fmt.Sprintf("%s is flagged for the owner, but these required files are missing: %s", e.Code, strings.Join(missing, ", "))), nil, nil
+			}
+			return text(fmt.Sprintf("%s handoff is complete. The owner can start production from the web app.", e.Code)), nil, nil
+		})
+
+	if o.Review != nil {
+		mcp.AddTool(s, &mcp.Tool{Name: "get_review", Description: "Get the owner's timestamped review notes and Codex's reports for a preview revision, plus links to the contact sheet and preview.", Annotations: ro},
+			func(ctx context.Context, req *mcp.CallToolRequest, in reviewIn) (*mcp.CallToolResult, any, error) {
+				e, err := find(ctx, in.ref)
+				if err != nil {
+					return nil, nil, err
+				}
+				pkg, err := o.Review.Package(ctx, e, in.Revision, o.PublicURL)
+				if err != nil {
+					return nil, nil, err
+				}
+				return jsonText(pkg), nil, nil
+			})
+		mcp.AddTool(s, &mcp.Tool{Name: "submit_revision_prompt", Description: "Store a Codex revision prompt for the latest preview. It appears in the web app; the owner reviews it and starts Codex."},
+			func(ctx context.Context, req *mcp.CallToolRequest, in revisionPromptIn) (*mcp.CallToolResult, any, error) {
+				e, err := find(ctx, in.ref)
+				if err != nil {
+					return nil, nil, err
+				}
+				id, err := o.Review.SubmitPrompt(ctx, e, in.Prompt, "chatgpt")
+				if err != nil {
+					return nil, nil, err
+				}
+				return text(fmt.Sprintf("Stored revision prompt #%d for %s. The owner will see it on the review page.", id, e.Code)), nil, nil
+			})
+	}
 	return s
+}
+
+func missingNote(ctx context.Context, eps *episode.Service, id int64) string {
+	e, err := eps.GetByID(ctx, id)
+	if err != nil || len(e.MissingHandoff) == 0 {
+		return " All required handoff files are present."
+	}
+	return " Still missing: " + strings.Join(e.MissingHandoff, ", ")
 }
 
 func text(s string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: s}}}
 }
 
-func clientName(req *mcp.CallToolRequest) string {
-	if req == nil || req.Session == nil {
-		return "unknown"
-	}
-	if p := req.Session.InitializeParams(); p != nil && p.ClientInfo != nil {
-		return p.ClientInfo.Name + "/" + p.ClientInfo.Version
-	}
-	return "unknown"
-}
-
-// ---------- sandbox store ----------
-
-type uploadLink struct {
-	code, filename string
-	expires        time.Time
-}
-
-type store struct {
-	dir     string
-	mu      sync.Mutex
-	uploads map[string]uploadLink
-}
-
-func (s *store) create(in createEpisodeIn) (string, error) {
-	if strings.TrimSpace(in.Title) == "" || !slugRe.MatchString(in.Slug) {
-		return "", errors.New("title required and slug must match ^[a-z0-9][a-z0-9-]{0,63}$")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entries, _ := os.ReadDir(filepath.Join(s.dir, "episodes"))
-	code := fmt.Sprintf("SPIKE%03d", len(entries)+1)
-	d := filepath.Join(s.dir, "episodes", code+"-"+in.Slug)
-	if err := os.MkdirAll(filepath.Join(d, "handoff"), 0o755); err != nil {
-		return "", err
-	}
-	meta, _ := json.MarshalIndent(map[string]any{"code": code, "title": in.Title, "slug": in.Slug, "language": in.Language, "created_at": time.Now()}, "", "  ")
-	return code, os.WriteFile(filepath.Join(d, "episode.json"), meta, 0o644)
-}
-
-func (s *store) episodeDir(code string) (string, error) {
-	if !codeRe.MatchString(code) {
-		return "", errors.New("unknown episode code")
-	}
-	m, _ := filepath.Glob(filepath.Join(s.dir, "episodes", code+"-*"))
-	if len(m) != 1 {
-		return "", errors.New("unknown episode code")
-	}
-	return m[0], nil
-}
-
-func (s *store) write(code, name string, b []byte) (string, error) {
-	if !fileRe.MatchString(name) {
-		return "", errors.New("invalid filename")
-	}
-	d, err := s.episodeDir(code)
-	if err != nil {
-		return "", err
-	}
-	p := filepath.Join(d, "handoff", name)
-	if filepath.Dir(p) != filepath.Join(d, "handoff") {
-		return "", errors.New("invalid path")
-	}
-	if err := os.WriteFile(p, b, 0o644); err != nil {
-		return "", err
-	}
-	rel, _ := filepath.Rel(s.dir, p)
-	return rel, nil
-}
-
-func (s *store) list() []map[string]any {
-	m, _ := filepath.Glob(filepath.Join(s.dir, "episodes", "*", "episode.json"))
-	sort.Strings(m)
-	out := []map[string]any{}
-	for _, p := range m {
-		var meta map[string]any
-		b, err := os.ReadFile(p)
-		if err != nil || json.Unmarshal(b, &meta) != nil {
-			continue
-		}
-		files, _ := os.ReadDir(filepath.Join(filepath.Dir(p), "handoff"))
-		names := []string{}
-		for _, f := range files {
-			names = append(names, f.Name())
-		}
-		meta["handoff_files"] = names
-		out = append(out, meta)
-	}
-	return out
-}
-
-func (s *store) handleUpload(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	s.mu.Lock()
-	u, ok := s.uploads[id]
-	if ok {
-		delete(s.uploads, id)
-	}
-	s.mu.Unlock()
-	if !ok || time.Now().After(u.expires) {
-		http.Error(w, "upload link invalid or expired", http.StatusNotFound)
-		return
-	}
-	body := io.Reader(http.MaxBytesReader(w, r.Body, 90<<20))
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
-		f, _, err := r.FormFile("file")
-		if err != nil {
-			http.Error(w, "multipart field 'file' missing", http.StatusBadRequest)
-			return
-		}
-		defer f.Close()
-		body = f
-	}
-	b, err := io.ReadAll(body)
-	if err != nil || len(b) == 0 {
-		http.Error(w, "empty or too large body", http.StatusBadRequest)
-		return
-	}
-	p, err := s.write(u.code, u.filename, b)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	s.event("upload", map[string]any{"path": p, "bytes": len(b), "ua": r.UserAgent()})
-	fmt.Fprintf(w, "saved %s (%d bytes)\n", p, len(b))
-}
-
-func (s *store) event(kind string, data map[string]any) {
-	data["kind"] = kind
-	slog.Info("mcp event", "data", data)
-	data["ts"] = time.Now().Format(time.RFC3339)
-	b, _ := json.Marshal(data)
-	f, err := os.OpenFile(filepath.Join(s.dir, "events.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	f.Write(append(b, '\n'))
+func jsonText(v any) *mcp.CallToolResult {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	return text(string(b))
 }
 
 // ---------- auth, host allowlist, debug log ----------
@@ -384,6 +366,7 @@ func debugLog(path string, next http.Handler) http.Handler {
 			"req_headers": hdr, "req_body": clip(string(reqBody), 3000), "status": rec.code, "resp_body": clip(rec.body.String(), 3000)})
 		mu.Lock()
 		defer mu.Unlock()
+		os.MkdirAll(filepath.Dir(path), 0o755)
 		if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 			f.Write(append(line, '\n'))
 			f.Close()
@@ -415,10 +398,4 @@ func clip(s string, n int) string {
 		return s[:n] + "…"
 	}
 	return s
-}
-
-func randHex(n int) string {
-	b := make([]byte, n)
-	rand.Read(b)
-	return hex.EncodeToString(b)
 }

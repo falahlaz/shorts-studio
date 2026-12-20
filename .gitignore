@@ -6,3 +6,4 @@ dist/
 *.db
 apps/server/internal/web/dist/*
 !apps/server/internal/web/dist/.gitkeep
+*.tsbuildinfo

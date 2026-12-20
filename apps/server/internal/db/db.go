@@ -7,9 +7,12 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -81,4 +84,24 @@ func migrate(ctx context.Context, d *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// Backup writes a consistent copy of the database into dir as
+// studio-YYYYMMDD.db and keeps the newest keep copies.
+func Backup(ctx context.Context, d *sql.DB, dir string, keep int) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	out := filepath.Join(dir, "studio-"+time.Now().Format("20060102")+".db")
+	os.Remove(out)
+	if _, err := d.ExecContext(ctx, `VACUUM INTO ?`, out); err != nil {
+		return "", err
+	}
+	old, _ := filepath.Glob(filepath.Join(dir, "studio-*.db"))
+	sort.Strings(old)
+	for len(old) > keep {
+		os.Remove(old[0])
+		old = old[1:]
+	}
+	return out, nil
 }

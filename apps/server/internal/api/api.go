@@ -11,10 +11,16 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/falahlaz/shorts-studio/apps/server/internal/auth"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/config"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/events"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/jobs"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/media"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/review"
 )
 
 type Server struct {
@@ -24,6 +30,14 @@ type Server struct {
 	Limiter *auth.LoginLimiter
 	Web     fs.FS
 	Version string
+
+	Episodes *episode.Service
+	Jobs     *jobs.Service
+	Review   *review.Service
+	Events   *events.Broker
+	Media    *media.Service
+
+	workerLast atomic.Int64 // unix seconds of the last worker poll
 }
 
 // Routes registers the app routes on mux (MCP is mounted separately).
@@ -32,6 +46,11 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/login", s.login)
 	mux.HandleFunc("POST /api/auth/logout", s.logout)
 	mux.Handle("GET /api/me", s.Auth.Require(http.HandlerFunc(s.me)))
+	mux.Handle("POST /api/me/password", s.Auth.Require(http.HandlerFunc(s.changePassword)))
+	if s.Episodes != nil {
+		s.episodeRoutes(mux)
+		s.workerRoutes(mux)
+	}
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeErr(w, http.StatusNotFound, "endpoint tidak ada") })
 	mux.Handle("/internal/", localOnly(http.NotFoundHandler()))
 	mux.Handle("/", s.spa())
@@ -150,8 +169,11 @@ func Middleware(h http.Handler) http.Handler {
 		if strings.HasPrefix(p, "/mcp/") {
 			p = "/mcp/<secret>"
 		}
-		if strings.HasPrefix(p, "/assets/") {
-			return
+		if strings.HasPrefix(p, "/upload/") {
+			p = "/upload/<token>"
+		}
+		if strings.HasPrefix(p, "/assets/") || (p == "/internal/worker/next" && rec.code == http.StatusNoContent) {
+			return // static files and idle worker polls would flood the log
 		}
 		slog.Info("http", "method", r.Method, "path", p, "status", rec.code, "ms", time.Since(start).Milliseconds(), "ip", clientIP(r), "ua", r.UserAgent())
 	})
@@ -188,4 +210,26 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Current string `json:"current"`
+		Next    string `json:"next"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "body JSON tidak valid")
+		return
+	}
+	u, _ := auth.UserFrom(r.Context())
+	c, _ := r.Cookie(auth.CookieName)
+	tok := ""
+	if c != nil {
+		tok = c.Value
+	}
+	if err := s.Auth.ChangePassword(r.Context(), u.ID, in.Current, in.Next, tok); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

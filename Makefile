@@ -2,7 +2,7 @@ VERSION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 IMAGE   ?= falahlaz/shorts-studio:main
 APP_DIR ?= $(HOME)/apps/shorts-studio
 
-.PHONY: test web build image deploy logs user
+.PHONY: test web build image deploy logs user worker
 
 test:
 	cd apps/server && go vet ./... && go test ./...
@@ -28,3 +28,9 @@ logs:
 # make user U=evira N=Evira R=publisher   (prompts for the password)
 user:
 	cd $(APP_DIR) && docker compose exec -T app shorts-studio user create --username $(U) --name "$(N)" --role $(R)
+
+# Build and (re)start the host Codex worker (systemd user unit).
+worker:
+	cd apps/server && CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=$(VERSION)" -o $(APP_DIR)/bin/shorts-studio-worker ./cmd/worker
+	mkdir -p $(HOME)/.config/systemd/user && cp deploy/shorts-studio-worker.service $(HOME)/.config/systemd/user/
+	systemctl --user daemon-reload && systemctl --user enable shorts-studio-worker && systemctl --user restart shorts-studio-worker

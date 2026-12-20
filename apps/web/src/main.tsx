@@ -9,6 +9,11 @@ import type { Role } from '@/lib/api'
 import { Home } from '@/routes/Home'
 import { Login } from '@/routes/Login'
 import { UploadQueue } from '@/routes/UploadQueue'
+import { ActivityPage } from '@/routes/ActivityPage'
+import { EpisodePage } from '@/routes/EpisodePage'
+import { Jobs } from '@/routes/Jobs'
+import { ReviewPage } from '@/routes/ReviewPage'
+import { PasswordCard, SettingsPage } from '@/routes/SettingsPage'
 import './index.css'
 
 const queryClient = new QueryClient({
@@ -20,12 +25,13 @@ function Splash() {
 }
 
 /** Signs-in gate; renders the layout that fits the user's role. */
-function Authed({ roles }: { roles?: Role[] }) {
+function Authed({ roles, bare }: { roles?: Role[]; bare?: boolean }) {
   const { data: me, isLoading, isError } = useMe()
   if (isLoading) return <Splash />
   if (isError) return <p className="p-8 text-danger">Server tidak bisa dihubungi. Coba muat ulang.</p>
   if (!me) return <Navigate to="/login" replace />
   if (roles && !roles.includes(me.role)) return <Navigate to={homeFor(me)} replace />
+  if (bare) return <Outlet />
   return me.role === 'owner' ? <Shell /> : <PublisherLayout />
 }
 
@@ -40,6 +46,10 @@ function PublisherLayout() {
           <span className="flex size-8 items-center justify-center rounded-lg bg-fg text-sm font-bold text-bg">S</span>
           Shorts Studio
         </Link>
+        <div className="flex items-center gap-1">
+        <Link to="/account" className="flex h-10 items-center rounded-[10px] px-3 text-sm text-muted hover:bg-surface-2 hover:text-fg">
+          Akun
+        </Link>
         <button
           type="button"
           onClick={() => logout.mutate(undefined, { onSuccess: () => navigate('/login', { replace: true }) })}
@@ -48,6 +58,7 @@ function PublisherLayout() {
           {me?.name}
           <LogOut size={17} strokeWidth={1.7} aria-hidden="true" />
         </button>
+        </div>
       </header>
       <Outlet />
     </div>
@@ -67,8 +78,24 @@ function NotFound(): ReactNode {
 
 const router = createBrowserRouter([
   { path: '/login', element: <Login /> },
-  { element: <Authed roles={['owner']} />, children: [{ path: '/', element: <Home /> }] },
-  { element: <Authed />, children: [{ path: '/upload', element: <UploadQueue /> }] },
+  {
+    element: <Authed roles={['owner']} />,
+    children: [
+      { path: '/', element: <Home /> },
+      { path: '/e/:channel/:code', element: <EpisodePage /> },
+      { path: '/jobs', element: <Jobs /> },
+      { path: '/activity', element: <ActivityPage /> },
+      { path: '/settings', element: <SettingsPage /> },
+    ],
+  },
+  { element: <Authed roles={['owner']} bare />, children: [{ path: '/e/:channel/:code/review', element: <ReviewPage /> }] },
+  {
+    element: <Authed />,
+    children: [
+      { path: '/upload', element: <UploadQueue /> },
+      { path: '/account', element: <div className="mx-auto max-w-[560px] px-4 py-6"><PasswordCard /></div> },
+    ],
+  },
   { path: '*', element: <NotFound /> },
 ])
 

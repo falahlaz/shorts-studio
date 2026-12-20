@@ -151,7 +151,9 @@ func ClearCookie(w http.ResponseWriter, secure bool) {
 
 type ctxKey struct{}
 
-func WithUser(ctx context.Context, u User) context.Context { return context.WithValue(ctx, ctxKey{}, u) }
+func WithUser(ctx context.Context, u User) context.Context {
+	return context.WithValue(ctx, ctxKey{}, u)
+}
 
 func UserFrom(ctx context.Context) (User, bool) {
 	u, ok := ctx.Value(ctxKey{}).(User)
@@ -212,4 +214,28 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
+}
+
+// ChangePassword checks the current password, sets a new one and ends the
+// user's other sessions (keepToken stays valid).
+func (s *Store) ChangePassword(ctx context.Context, userID int64, current, next, keepToken string) error {
+	var hash string
+	if err := s.DB.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&hash); err != nil {
+		return err
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(current)) != nil {
+		return errors.New("password lama salah")
+	}
+	if len(next) < 10 {
+		return errors.New("password baru minimal 10 karakter")
+	}
+	nh, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, string(nh), userID); err != nil {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND id != ?`, userID, hashToken(keepToken))
+	return err
 }

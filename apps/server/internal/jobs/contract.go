@@ -1,0 +1,64 @@
+package jobs
+
+import (
+	"fmt"
+
+	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
+)
+
+// Status is the shape Codex must end with (enforced by --output-schema).
+type Status struct {
+	Status string `json:"status"` // ok, needs_approval, blocked
+	Reason string `json:"reason"`
+	Checks struct {
+		FactCheck string `json:"fact_check"`
+		Technical string `json:"technical"`
+		Licensing string `json:"licensing"`
+	} `json:"checks"`
+	DurationSeconds float64 `json:"duration_seconds"`
+	Notes           string  `json:"notes"`
+}
+
+// OutputSchema is passed to `codex exec --output-schema`.
+const OutputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "reason", "checks", "duration_seconds", "notes"],
+  "properties": {
+    "status": {"type": "string", "enum": ["ok", "needs_approval", "blocked"]},
+    "reason": {"type": "string", "description": "Why the run stopped or what the owner must decide; empty when ok."},
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fact_check", "technical", "licensing"],
+      "properties": {
+        "fact_check": {"type": "string", "enum": ["pass", "fail", "unknown"]},
+        "technical": {"type": "string", "enum": ["pass", "fail", "unknown"]},
+        "licensing": {"type": "string", "enum": ["pass", "fail", "unknown"]}
+      }
+    },
+    "duration_seconds": {"type": "number", "description": "Duration of the delivered video, 0 if none."},
+    "notes": {"type": "string", "description": "Short summary of what was delivered and any deviations."}
+  }
+}`
+
+// contractFooter tells Codex where to read and write and how to stop.
+func contractFooter(e episode.Episode, epDir string, j Job) string {
+	out := fmt.Sprintf("%s/review/%s/", epDir, j.Revision)
+	what := "the preview video (*.mp4, delivery speed), a contact sheet (*contact-sheet*.jpg), keyframes if useful, REVIEW.md, TECHNICAL-VALIDATION.md and LICENSING.md"
+	if j.Kind == "final" {
+		out = epDir + "/final/"
+		what = "the final master video (name it " + e.Code + "-master.mp4, 1080x1920), TECHNICAL-VALIDATION.md and LICENSING.md"
+	}
+	return fmt.Sprintf(`---
+## Shorts Studio run contract (%s, job %d, %s)
+
+- Episode folder: %s/ (handoff files are in %s/handoff/).
+- Write this run's deliverables into %s : %s.
+- Do not write this run's deliverables into deliverables/ or anywhere else. Working files may stay in your usual project folders.
+- Do not spend paid credits (ElevenLabs or any paid media) beyond what the handoff explicitly authorizes. If more is needed, stop and finish with status "needs_approval" and say exactly what needs approval.
+- Never publish or upload anything.
+- If something blocks you (missing input, broken tool), stop and finish with status "blocked" and the reason.
+- Finish with a final message that matches the provided JSON output schema.`,
+		e.Code, j.ID, j.Kind, epDir, epDir, out, what)
+}
