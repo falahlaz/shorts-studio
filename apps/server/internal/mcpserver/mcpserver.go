@@ -32,6 +32,8 @@ type Options struct {
 	DebugLog   string // JSONL of MCP request/response bodies; empty disables
 	Episodes   *episode.Service
 	Review     *review.Service
+	FileHosts  []string // download hosts for save_file; default ChatGPT's
+	AllowHTTP  bool     // tests only: allow http and loopback downloads
 }
 
 // Mount registers /mcp and /mcp/{secret} on mux.
@@ -52,7 +54,8 @@ func Mount(mux *http.ServeMux, o Options) error {
 }
 
 const instructions = `Shorts Studio stores YouTube Shorts productions on the studio server.
-Creative flow: create_episode → save_handoff_file for each text file (CODEX_PROMPT.md, script_locked.txt, script_tts.txt, shot_directions.md, narration_direction.md, acceptance_criteria.md, audio_subtitles.md, voice_config.json) → save_image or request_upload_link for storyboard.png and thumbnail.png → save_publish_package for youtube, tiktok and facebook → mark_handoff_ready.
+Creative flow: create_episode → save_handoff_file for each text file (CODEX_PROMPT.md, script_locked.txt, script_tts.txt, shot_directions.md, narration_direction.md, acceptance_criteria.md, audio_subtitles.md, voice_config.json) → save_file for images from the conversation (storyboard.png goes to handoff/, thumbnail.png to publish/) → save_publish_package for youtube, tiktok and facebook → mark_handoff_ready.
+If save_file is not possible, use request_upload_link and ask the owner to download the image from the chat and upload it at that link; you cannot upload to it yourself.
 Revision flow: get_review shows the owner's timestamped notes and Codex's reports for the latest preview; write a precise Codex revision prompt and store it with submit_revision_prompt. The owner starts Codex from the web app.`
 
 type ref struct {
@@ -76,7 +79,7 @@ type createIn struct {
 	Language  string   `json:"language,omitempty" jsonschema:"id or en"`
 	TopicKeys []string `json:"topic_keys,omitempty" jsonschema:"short keys used to detect duplicate topics"`
 }
-type saveFileIn struct {
+type saveTextIn struct {
 	ref
 	Filename string `json:"filename" jsonschema:"file name such as script_locked.txt or CODEX_PROMPT.md (.md, .txt, .json)"`
 	Content  string `json:"content" jsonschema:"full text content of the file"`
@@ -85,6 +88,11 @@ type saveImageIn struct {
 	ref
 	Filename string `json:"filename" jsonschema:"storyboard.png, thumbnail.png or another .png/.jpg/.webp name; thumbnail.* goes to publish/"`
 	Base64   string `json:"base64" jsonschema:"image bytes encoded as base64 (a data: URL prefix is accepted)"`
+}
+type saveFileIn struct {
+	ref
+	Filename string  `json:"filename" jsonschema:"name to store it as, e.g. storyboard.png, thumbnail.png or rig.zip; thumbnail.* goes to publish/, everything else to handoff/"`
+	File     fileRef `json:"file" jsonschema:"the image or file from this conversation"`
 }
 type uploadLinkIn struct {
 	ref
@@ -164,7 +172,7 @@ func newServer(o Options) *mcp.Server {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "save_handoff_file", Description: "Save one text file (.md, .txt or .json) into the episode's handoff folder. Overwrites a file with the same name."},
-		func(ctx context.Context, req *mcp.CallToolRequest, in saveFileIn) (*mcp.CallToolResult, any, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, in saveTextIn) (*mcp.CallToolResult, any, error) {
 			if len(in.Content) > 1<<20 {
 				return nil, nil, errors.New("content larger than 1 MB")
 			}
@@ -179,7 +187,39 @@ func newServer(o Options) *mcp.Server {
 			return text(fmt.Sprintf("Saved %s/%s (%d bytes).%s", e.Code, rel, len(in.Content), missingNote(ctx, eps, e.ID))), nil, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "save_image", Description: "Save an image sent as base64. storyboard.png goes to handoff/, thumbnail.png to publish/. For large files use request_upload_link."},
+	fetch := newFetcher(o.FileHosts, o.AllowHTTP)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "save_file",
+		Description: "Save an image or file from this conversation (for example the generated storyboard or thumbnail) into the episode. Pass the file itself in the file parameter; no base64 needed. storyboard.* goes to handoff/, thumbnail.* to publish/.",
+		Meta:        mcp.Meta{"openai/fileParams": []string{"file"}},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in saveFileIn) (*mcp.CallToolResult, any, error) {
+		if in.File.DownloadURL == "" {
+			return nil, nil, fmt.Errorf("file.download_url is empty (file_id %q); attach the file from the conversation", in.File.FileID)
+		}
+		e, err := find(ctx, in.ref)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := episode.ValidFileName(in.Filename, episode.AssetExts); err != nil {
+			return nil, nil, err
+		}
+		b, ctype, err := fetch.get(ctx, in.File.DownloadURL)
+		if err != nil {
+			return nil, nil, err
+		}
+		if episode.ImageExts[strings.ToLower(filepath.Ext(in.Filename))] {
+			if sniff := http.DetectContentType(b); !strings.HasPrefix(sniff, "image/") {
+				return nil, nil, fmt.Errorf("downloaded data is %s (server said %q), not an image", sniff, ctype)
+			}
+		}
+		rel, err := eps.WriteFile(ctx, e, episode.AreaFor(in.Filename), in.Filename, b, episode.AssetExts, "chatgpt")
+		if err != nil {
+			return nil, nil, err
+		}
+		return text(fmt.Sprintf("Saved %s/%s (%d bytes).", e.Code, rel, len(b))), nil, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "save_image", Description: "Save a SMALL image sent as base64 (under ~100 KB). For images from the conversation use save_file instead."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in saveImageIn) (*mcp.CallToolResult, any, error) {
 			raw := strings.TrimSpace(in.Base64)
 			if i := strings.Index(raw, ","); strings.HasPrefix(raw, "data:") && i > 0 {
@@ -206,18 +246,18 @@ func newServer(o Options) *mcp.Server {
 			return text(fmt.Sprintf("Saved %s/%s (%d bytes).", e.Code, rel, len(b))), nil, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "request_upload_link", Description: "Get a one-time URL (valid 30 minutes) to upload a file with HTTP PUT (raw body) or POST (multipart field 'file'). Use for images or ZIPs too large for save_image."},
+	mcp.AddTool(s, &mcp.Tool{Name: "request_upload_link", Description: "Fallback when save_file fails: get a one-time URL (valid 24 hours) where the OWNER uploads a file in the browser. You cannot upload to it yourself; give the link to the owner and tell them to download the file from this chat first and pick it on that page."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in uploadLinkIn) (*mcp.CallToolResult, any, error) {
 			e, err := find(ctx, in.ref)
 			if err != nil {
 				return nil, nil, err
 			}
-			token, err := eps.CreateUploadLink(ctx, e, in.Filename, 30*time.Minute)
+			token, err := eps.CreateUploadLink(ctx, e, in.Filename, 24*time.Hour)
 			if err != nil {
 				return nil, nil, err
 			}
 			url := o.PublicURL + "/upload/" + token
-			return text(fmt.Sprintf("Upload URL (one use, 30 min): %s\nExample: curl -X PUT --data-binary @%s %s\nThe owner can also open the URL in a browser to pick the file.", url, in.Filename, url)), nil, nil
+			return text(fmt.Sprintf("Give this to the owner: download %s from this chat, open %s (one use, valid 24 hours) and pick the file. Tools with network access can also PUT the raw bytes to that URL.", in.Filename, url)), nil, nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "save_publish_package", Description: "Save the title, description/caption and hashtags for one platform (youtube, tiktok or facebook)."},

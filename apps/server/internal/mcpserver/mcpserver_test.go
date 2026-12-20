@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,7 +32,17 @@ func TestEndToEndNewestProtocol(t *testing.T) {
 	defer d.Close()
 	eps := &episode.Service{DB: d, ContentRoot: root}
 	mux := http.NewServeMux()
-	if err := Mount(mux, Options{Token: token, PublicURL: "http://x", PublicHost: "studio.example", Episodes: eps, Review: &review.Service{DB: d, Episodes: eps}}); err != nil {
+	pngBytes, _ := base64.StdEncoding.DecodeString(png1)
+	files := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/story.png" {
+			w.Write(pngBytes)
+			return
+		}
+		w.Write([]byte("not an image"))
+	}))
+	defer files.Close()
+	if err := Mount(mux, Options{Token: token, PublicURL: "http://x", PublicHost: "studio.example", Episodes: eps, Review: &review.Service{DB: d, Episodes: eps},
+		FileHosts: []string{"127.0.0.1"}, AllowHTTP: true}); err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(mux)
@@ -75,6 +86,25 @@ func TestEndToEndNewestProtocol(t *testing.T) {
 	}
 	if _, isErr := call("save_image", with("filename", "x.png", "base64", base64.StdEncoding.EncodeToString([]byte("not an image")))); !isErr {
 		t.Fatal("non-image accepted")
+	}
+	tools, err := s.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tl := range tools.Tools {
+		if tl.Name == "save_file" && fmt.Sprint(tl.Meta["openai/fileParams"]) != "[file]" {
+			t.Fatalf("save_file meta = %v", tl.Meta)
+		}
+	}
+	fileArg := func(u string) map[string]any { return map[string]any{"download_url": u, "file_id": "file-1"} }
+	if txt, isErr := call("save_file", with("filename", "storyboard.png", "file", fileArg(files.URL+"/story.png"))); isErr || !strings.Contains(txt, "handoff/storyboard.png") {
+		t.Fatalf("save_file: %s", txt)
+	}
+	if _, isErr := call("save_file", with("filename", "thumbnail.png", "file", fileArg(files.URL+"/text"))); !isErr {
+		t.Fatal("non-image saved as png")
+	}
+	if txt, isErr := call("save_file", with("filename", "thumbnail.png", "file", fileArg("https://evil.example/x.png"))); !isErr || !strings.Contains(txt, "not a ChatGPT file host") {
+		t.Fatalf("foreign host: %s", txt)
 	}
 	if txt, isErr := call("save_publish_package", with("platform", "tiktok", "title", "Judul", "description", "Caption", "hashtags", "#a #b")); isErr {
 		t.Fatalf("publish: %s", txt)
