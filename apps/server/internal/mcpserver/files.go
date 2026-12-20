@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -27,6 +28,10 @@ const maxFetch = 50 << 20
 // Downloads anywhere else are refused so the tool cannot be used to make the
 // server fetch arbitrary URLs.
 var defaultFileHosts = []string{"oaiusercontent.com", "openai.com", "chatgpt.com", "oaistatic.com"}
+
+// ChatGPT also hands out signed links to OpenAI's Azure blob accounts, e.g.
+// oaisdmntprindiasocentral.blob.core.windows.net. Only oai* accounts pass.
+var openAIBlobRe = regexp.MustCompile(`^oai[a-z0-9]{0,60}\.blob\.core\.windows\.net$`)
 
 type fetcher struct {
 	hosts     []string
@@ -63,6 +68,9 @@ func (f *fetcher) check(u *url.URL) error {
 		if host == h || strings.HasSuffix(host, "."+h) {
 			return nil
 		}
+	}
+	if openAIBlobRe.MatchString(host) {
+		return nil
 	}
 	return fmt.Errorf("download host %s is not a ChatGPT file host", host)
 }
