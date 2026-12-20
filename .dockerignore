@@ -1,0 +1,7 @@
+**/node_modules
+apps/web/dist
+apps/server/internal/web/dist/*
+bin/
+.spike-data/
+.env
+.git

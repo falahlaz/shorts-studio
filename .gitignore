@@ -1,0 +1,8 @@
+.spike-data/
+/bin/
+.env
+node_modules/
+dist/
+*.db
+apps/server/internal/web/dist/*
+!apps/server/internal/web/dist/.gitkeep

@@ -1,0 +1,16 @@
+# Deployed copy lives at ~/apps/shorts-studio/docker-compose.yml on arunoir.
+services:
+  app:
+    image: falahlaz/shorts-studio:main
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      STUDIO_PUBLIC_URL: ${STUDIO_PUBLIC_URL:-https://studio.arunoir.space}
+      STUDIO_COOKIE_SECURE: ${STUDIO_COOKIE_SECURE:-true}
+      TZ: Asia/Jakarta
+    ports:
+      - "127.0.0.1:${STUDIO_PORT:-8094}:8080"
+    volumes:
+      - ./data:/data
+      - ${CONTENT_ROOT:-/home/falahlaz/Contents}:/content
