@@ -78,3 +78,19 @@ func (s *Service) PublisherQueue(ctx context.Context) ([]Episode, error) {
 	}
 	return out, nil
 }
+
+// SetLegacyStage marks an imported episode as still in review or published.
+// Legacy episodes have no jobs or platform slots, so only these two apply.
+func (s *Service) SetLegacyStage(ctx context.Context, e Episode, stage, actor string) error {
+	if !e.Legacy {
+		return errors.New("hanya untuk episode lama")
+	}
+	if stage != "review" && stage != "published" {
+		return errors.New("status harus review atau published")
+	}
+	if err := s.SetStage(ctx, e.ID, stage); err != nil {
+		return err
+	}
+	s.Log(ctx, &e.ID, actor, "stage.changed", map[string]any{"from": e.Stage, "to": stage})
+	return nil
+}

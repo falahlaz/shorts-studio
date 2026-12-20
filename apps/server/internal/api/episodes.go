@@ -47,6 +47,7 @@ func (s *Server) episodeRoutes(mux *http.ServeMux) {
 	mux.Handle("PATCH /api/episodes/{id}/prompts/{pid}", owner(s.updatePrompt))
 	mux.Handle("GET /api/episodes/{id}/review-brief", owner(s.reviewBrief))
 	mux.Handle("POST /api/episodes/{id}/approve-final", owner(s.approveFinal))
+	mux.Handle("POST /api/episodes/{id}/legacy-stage", owner(s.legacyStage))
 	mux.Handle("POST /api/episodes/{id}/publications/{platform}", anyone(s.setPublication))
 
 	mux.Handle("GET /api/jobs", owner(s.listJobs))
@@ -600,6 +601,25 @@ func (s *Server) approveFinal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Episodes.ApproveFinal(r.Context(), e, actor(r)); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) legacyStage(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.episodeFor(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Stage string `json:"stage"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.Episodes.SetLegacyStage(r.Context(), e, in.Stage, actor(r)); err != nil {
 		fail(w, err)
 		return
 	}

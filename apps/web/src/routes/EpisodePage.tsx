@@ -154,6 +154,13 @@ function NextAction({ e }: { e: EpisodeDetail }) {
   }
   const produce = useMutation({ mutationFn: () => api.startJob(e.id, 'produce'), onSuccess: refresh })
   const approve = useMutation({ mutationFn: () => api.approveFinal(e.id), onSuccess: refresh })
+  const legacyStage = useMutation({
+    mutationFn: (stage: 'review' | 'published') => api.setLegacyStage(e.id, stage),
+    onSuccess: () => {
+      refresh()
+      qc.invalidateQueries({ queryKey: ['episodes'] })
+    },
+  })
   const active = e.jobs?.find((j) => j.status === 'running' || j.status === 'queued')
   const lastJob = e.jobs?.[0]
   const finalMedia = e.media.find((m) => m.revision === 'final')
@@ -175,11 +182,21 @@ function NextAction({ e }: { e: EpisodeDetail }) {
           Episode lama: hanya bisa dilihat, Codex tidak dijalankan dari sini. File tetap di{' '}
           <span className="font-mono text-xs">{e.dir}</span>.
         </p>
-        {e.media.some((m) => m.revision.startsWith('r')) && (
-          <Button variant="secondary" onClick={() => navigate(episodePath(e, '/review'))}>
-            Putar revisi
+        <div className="flex flex-wrap gap-2">
+          {e.media.some((m) => m.revision.startsWith('r')) && (
+            <Button variant="secondary" onClick={() => navigate(episodePath(e, '/review'))}>
+              Putar revisi
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            disabled={legacyStage.isPending}
+            onClick={() => legacyStage.mutate(e.stage === 'published' ? 'review' : 'published')}
+          >
+            {e.stage === 'published' ? 'Tandai belum tayang' : 'Tandai sudah tayang'}
           </Button>
-        )}
+        </div>
+        <ErrorText error={legacyStage.error} />
       </Card>
     )
   }

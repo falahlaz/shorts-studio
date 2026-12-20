@@ -231,6 +231,8 @@ export const api = {
     request<void>('PATCH', `/api/episodes/${id}/prompts/${pid}`, b),
   reviewBrief: (id: number, revision?: string) =>
     request<{ markdown: string }>('GET', `/api/episodes/${id}/review-brief${q({ revision })}`),
+  setLegacyStage: (id: number, stage: 'review' | 'published') =>
+    request<void>('POST', `/api/episodes/${id}/legacy-stage`, { stage }),
   approveFinal: (id: number) => request<void>('POST', `/api/episodes/${id}/approve-final`),
   setPublication: (id: number, p: Platform, b: { status: Publication['status']; url?: string }) =>
     request<void>('POST', `/api/episodes/${id}/publications/${p}`, b),
