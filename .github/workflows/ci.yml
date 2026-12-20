@@ -14,12 +14,12 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: apps/server/go.mod
           cache-dependency-path: apps/server/go.sum
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -28,7 +28,9 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Web
         working-directory: apps/web
-        run: npm ci && npx tsc --noEmit -p . && npm run build
+        run: |
+          npm ci && npx tsc --noEmit -p . && npm run build
+          mkdir -p ../server/internal/web/dist && cp -r dist/. ../server/internal/web/dist/   # embedded by the Go binary
       - name: Go
         working-directory: apps/server
         run: go vet ./... && go test ./...
@@ -44,7 +46,7 @@ jobs:
       SSH_USER: ${{ secrets.SSH_USER }}
       SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdPVcYqanLhhuf/+u0lyhvdZp2oxrdnSdaPYlevNwlj
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install cloudflared
         run: |
           curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
