@@ -65,6 +65,15 @@ func TestImportGroupsVariants(t *testing.T) {
 	if e18.Stage != "review" || e18.Title != "Kulkas" {
 		t.Fatalf("EP018 = %s %q", e18.Stage, e18.Title)
 	}
+	if err := eps.SetLegacyStage(ctx, e18, "published", "t"); err != nil {
+		t.Fatal(err)
+	}
+	if e18, _ = eps.GetByID(ctx, e18.ID); e18.Stage != "published" {
+		t.Fatalf("legacy stage = %s", e18.Stage)
+	}
+	if err := eps.SetLegacyStage(ctx, e18, "final", "t"); err == nil {
+		t.Fatal("bad legacy stage accepted")
+	}
 	if res, _ := Run(ctx, d, eps); len(res.Added) != 0 || len(res.Skipped) != 3 {
 		t.Fatalf("second run = %+v", res)
 	}
