@@ -16,6 +16,7 @@ export function UploadQueue() {
   useLiveSync()
   const q = useQuery({ queryKey: ['publish-queue'], queryFn: api.publishQueue })
   const mine: Platform[] = me?.role === 'publisher' ? ['tiktok', 'facebook'] : ['youtube']
+  const platforms: Platform[] = me?.role === 'owner' ? ['youtube', 'tiktok', 'facebook'] : mine
   const todo = (q.data ?? []).filter((e) => e.stage === 'distribution')
   const done = (q.data ?? []).filter((e) => e.stage === 'published').slice(0, 10)
 
@@ -40,13 +41,13 @@ export function UploadQueue() {
         </Card>
       )}
       {todo.map((e) => (
-        <UploadCard key={e.id} e={e} mine={mine} defaultOpen />
+        <UploadCard key={e.id} e={e} platforms={platforms} defaultOpen />
       ))}
       {done.length > 0 && (
         <section className="mt-4 flex flex-col gap-3">
           <h2 className="text-sm font-medium text-subtle">Sudah tayang</h2>
           {done.map((e) => (
-            <UploadCard key={e.id} e={e} mine={mine} />
+            <UploadCard key={e.id} e={e} platforms={platforms} />
           ))}
         </section>
       )}
@@ -54,11 +55,13 @@ export function UploadQueue() {
   )
 }
 
-function UploadCard({ e, mine, defaultOpen }: { e: Episode; mine: Platform[]; defaultOpen?: boolean }) {
+function UploadCard({ e, platforms, defaultOpen }: { e: Episode; platforms: Platform[]; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(!!defaultOpen)
   const d = useQuery({ queryKey: ['episode', e.id], queryFn: () => api.episode(e.id), enabled: open })
-  const final = d.data?.media.find((m) => m.revision === 'final')
-  const pending = e.publications.filter((p) => mine.includes(p.platform) && p.status === 'pending')
+  const detail = d.data
+  const video = detail?.media.find((m) => m.revision === 'final')?.video ?? (e.legacy ? detail?.poster_video : undefined)
+  const isPreview = e.legacy && video?.split('/').at(-1)?.includes('preview')
+  const pending = e.publications.filter((p) => platforms.includes(p.platform) && p.status === 'pending')
   return (
     <Card className="overflow-hidden">
       <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="flex w-full items-center gap-3 p-4 text-left">
@@ -75,35 +78,35 @@ function UploadCard({ e, mine, defaultOpen }: { e: Episode; mine: Platform[]; de
       </button>
       {open && (
         <div className="flex flex-col gap-5 border-t border-line p-4">
-          {!d.data ? (
+          {!detail ? (
             <Skeleton className="h-48" />
           ) : (
             <>
               <div className="flex gap-4">
-                {final?.video ? (
+                {video ? (
                   <video
                     controls
                     playsInline
                     preload="metadata"
-                    poster={posterURL(e.id, final.video)}
-                    src={fileURL(e.id, final.video)}
+                    poster={posterURL(e.id, video)}
+                    src={fileURL(e.id, video)}
                     className="aspect-[9/16] w-[130px] shrink-0 rounded-xl bg-black sm:w-[170px]"
                   />
                 ) : (
                   <div className="flex aspect-[9/16] w-[130px] items-center justify-center rounded-xl bg-surface-2 text-xs text-subtle">Tidak ada video</div>
                 )}
                 <div className="flex min-w-0 flex-1 flex-col gap-2">
-                  {final?.video && (
+                  {video && (
                     <a
-                      href={fileURL(e.id, final.video, true)}
+                      href={fileURL(e.id, video, true)}
                       className="inline-flex h-11 items-center justify-center gap-2 rounded-[10px] bg-fg px-4 text-sm font-semibold text-bg"
                     >
-                      <Download size={16} aria-hidden="true" /> Download video
+                      <Download size={16} aria-hidden="true" /> {isPreview ? 'Download preview' : 'Download video'}
                     </a>
                   )}
-                  {d.data.thumbnail && (
+                  {detail.thumbnail && (
                     <a
-                      href={fileURL(e.id, d.data.thumbnail, true)}
+                      href={fileURL(e.id, detail.thumbnail, true)}
                       className="inline-flex h-11 items-center justify-center gap-2 rounded-[10px] border border-line-strong px-4 text-sm"
                     >
                       <ImageIcon size={16} aria-hidden="true" /> Thumbnail
@@ -111,8 +114,8 @@ function UploadCard({ e, mine, defaultOpen }: { e: Episode; mine: Platform[]; de
                   )}
                 </div>
               </div>
-              {mine.map((p) => {
-                const pkg = d.data.publish.find((x) => x.platform === p)
+              {platforms.filter((p) => detail.publications.some((x) => x.platform === p)).map((p) => {
+                const pkg = detail.publish.find((x) => x.platform === p)
                 const caption = pkg ? [pkg.title, pkg.description, pkg.hashtags].filter(Boolean).join('\n\n') : ''
                 return (
                   <div key={p} className="flex flex-col gap-2 rounded-[14px] border border-line p-3.5">
@@ -129,7 +132,7 @@ function UploadCard({ e, mine, defaultOpen }: { e: Episode; mine: Platform[]; de
                     ) : (
                       <p className="text-sm text-subtle">Caption belum ada.</p>
                     )}
-                    <PublicationRow e={d.data} platform={p} hideLabel />
+                    <PublicationRow e={detail} platform={p} hideLabel />
                   </div>
                 )
               })}

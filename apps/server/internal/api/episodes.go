@@ -116,15 +116,11 @@ func (s *Server) episodeFor(w http.ResponseWriter, r *http.Request) (episode.Epi
 		fail(w, err)
 		return e, false
 	}
-	if user(r).Role != auth.RoleOwner && !publisherVisible(e) {
+	if user(r).Role != auth.RoleOwner && !e.InPublishQueue() {
 		writeErr(w, http.StatusNotFound, episode.ErrNotFound.Error())
 		return e, false
 	}
 	return e, true
-}
-
-func publisherVisible(e episode.Episode) bool {
-	return !e.Legacy && (e.Stage == "distribution" || e.Stage == "published")
 }
 
 // ---------- episodes ----------
@@ -198,7 +194,7 @@ func (s *Server) getEpisode(w http.ResponseWriter, r *http.Request) {
 // lookup resolves /e/<channel>/<code> URLs to an episode id.
 func (s *Server) lookup(w http.ResponseWriter, r *http.Request) {
 	e, err := s.Episodes.Find(r.Context(), r.PathValue("channel"), r.PathValue("code"))
-	if err != nil || (user(r).Role != auth.RoleOwner && !publisherVisible(e)) {
+	if err != nil || (user(r).Role != auth.RoleOwner && !e.InPublishQueue()) {
 		writeErr(w, http.StatusNotFound, episode.ErrNotFound.Error())
 		return
 	}
@@ -217,10 +213,20 @@ func (s *Server) rescan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// fileAllowed limits publishers to final/ and publish/.
-func fileAllowed(u auth.User, rel string) bool {
+// fileAllowed limits publishers to an episode's distribution assets.
+func (s *Server) fileAllowed(ctx context.Context, u auth.User, e episode.Episode, rel string) bool {
 	if u.Role == auth.RoleOwner {
 		return true
+	}
+	if e.Legacy {
+		// Legacy episodes share a directory. Require an indexed file for this
+		// episode and allow its playable video when it has no separate master.
+		var allowed bool
+		err := s.DB.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM files WHERE episode_id = ? AND rel_path = ?
+			AND (area IN ('final', 'publish') OR (kind = 'video' AND rel_path = ?))
+		)`, e.ID, rel, e.PosterVideo).Scan(&allowed)
+		return err == nil && allowed
 	}
 	return strings.HasPrefix(rel, "final/") || strings.HasPrefix(rel, "publish/")
 }
@@ -231,7 +237,7 @@ func (s *Server) resolveFile(w http.ResponseWriter, r *http.Request) (episode.Ep
 		return e, "", "", false
 	}
 	rel := filepath.ToSlash(filepath.Clean(r.URL.Query().Get("path")))
-	if rel == "." || !fileAllowed(user(r), rel) {
+	if rel == "." || !s.fileAllowed(r.Context(), user(r), e, rel) {
 		writeErr(w, http.StatusNotFound, "file tidak ditemukan")
 		return e, "", "", false
 	}
