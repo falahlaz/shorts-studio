@@ -219,6 +219,7 @@ export const api = {
   jobEvents: (id: number, after = 0) => request<JobEvent[]>('GET', `/api/jobs/${id}/events${q({ after })}`),
   cancelJob: (id: number) => request<void>('POST', `/api/jobs/${id}/cancel`),
   retryJob: (id: number) => request<Job>('POST', `/api/jobs/${id}/retry`),
+  continueJob: (id: number, answer: string) => request<Job>('POST', `/api/jobs/${id}/continue`, { answer }),
 
   notes: (id: number, revision?: string) => request<Note[]>('GET', `/api/episodes/${id}/notes${q({ revision })}`),
   addNote: (id: number, b: { revision: string; timecode_ms: number | null; body: string }) =>

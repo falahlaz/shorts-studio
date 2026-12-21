@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button, ErrorText, Mono, StatusDot, TonePill } from '@/components/ui'
+import { Button, ErrorText, Mono, StatusDot, Textarea, TonePill } from '@/components/ui'
 import { api, type Job, type JobEvent } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { clock, duration, jobKindLabel, jobStatusLabel } from '@/lib/format'
@@ -94,6 +94,15 @@ export function JobHeader({ job }: { job: Job }) {
   const qc = useQueryClient()
   const cancel = useMutation({ mutationFn: () => api.cancelJob(job.id), onSuccess: () => qc.invalidateQueries({ queryKey: ['jobs'] }) })
   const retry = useMutation({ mutationFn: () => api.retryJob(job.id), onSuccess: () => qc.invalidateQueries({ queryKey: ['jobs'] }) })
+  const [answer, setAnswer] = useState('')
+  const cont = useMutation({
+    mutationFn: () => api.continueJob(job.id, answer),
+    onSuccess: () => {
+      setAnswer('')
+      qc.invalidateQueries({ queryKey: ['jobs'] })
+      qc.invalidateQueries({ queryKey: ['episode'] })
+    },
+  })
   const live = job.status === 'running' || job.status === 'queued'
   return (
     <div className="flex flex-col gap-3">
@@ -115,6 +124,28 @@ export function JobHeader({ job }: { job: Job }) {
           {job.attention_reason}
         </p>
       )}
+      {job.status === 'needs_attention' && (
+        <div className="flex flex-col gap-2 rounded-xl border border-line p-3">
+          <label htmlFor={`answer-${job.id}`} className="text-sm font-medium">
+            Jawab Codex
+          </label>
+          <p className="text-[13px] text-muted">
+            Tulis persetujuan atau keputusan lo. Jawaban disimpan di handoff/APPROVALS.md, lalu Codex lanjut dari sesi yang sama tanpa mengulang dari awal.
+          </p>
+          <Textarea
+            id={`answer-${job.id}`}
+            rows={3}
+            value={answer}
+            onChange={(e) => setAnswer(e.target.value)}
+            placeholder="Contoh: Disetujui 1 take narasi Pratama, maks 400 kredit ElevenLabs. Langganan Creator aktif, lisensi komersial OK."
+          />
+          <div>
+            <Button disabled={!answer.trim() || cont.isPending} onClick={() => cont.mutate()}>
+              {cont.isPending ? 'Mengirim…' : 'Setujui & lanjutkan'}
+            </Button>
+          </div>
+        </div>
+      )}
       <div className="flex flex-wrap gap-2">
         {live && (
           <Button variant="secondary" disabled={job.cancel_requested || cancel.isPending} onClick={() => cancel.mutate()}>
@@ -123,11 +154,11 @@ export function JobHeader({ job }: { job: Job }) {
         )}
         {(job.status === 'failed' || job.status === 'needs_attention') && (
           <Button variant="secondary" disabled={retry.isPending} onClick={() => retry.mutate()}>
-            Ulangi
+            {job.status === 'needs_attention' ? 'Ulangi dari awal' : 'Ulangi'}
           </Button>
         )}
       </div>
-      <ErrorText error={cancel.error ?? retry.error} />
+      <ErrorText error={cancel.error ?? retry.error ?? cont.error} />
     </div>
   )
 }

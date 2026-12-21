@@ -123,15 +123,29 @@ func TestLifecycle(t *testing.T) {
 	// Codex blocked → needs attention with reason; retry re-queues.
 	j3, _ := js.Enqueue(ctx, e, "revise", &pid, "t")
 	js.Next(ctx, "w1")
-	js.Finish(ctx, j3.ID, jobs.FinishInput{Status: "needs_approval", Reason: "Butuh 2000 kredit ElevenLabs"})
+	js.Finish(ctx, j3.ID, jobs.FinishInput{Status: "needs_approval", Reason: "Butuh 2000 kredit ElevenLabs", CodexSession: "sess-3"})
 	e, _ = eps.GetByID(ctx, e.ID)
 	if !e.NeedsAttention || !strings.Contains(e.AttentionReason, "ElevenLabs") {
 		t.Fatalf("attention = %v %q", e.NeedsAttention, e.AttentionReason)
 	}
-	if _, err := js.Retry(ctx, j3.ID, "t"); err != nil {
+	// Owner approves: same session resumes with the answer, same revision.
+	if _, err := js.Continue(ctx, j3.ID, "  ", "t"); err == nil {
+		t.Fatal("empty answer accepted")
+	}
+	if _, err := js.Continue(ctx, j3.ID, "Disetujui, maks 2000 kredit.", "t"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := js.Continue(ctx, j3.ID, "lagi", "t"); err == nil {
+		t.Fatal("continued twice")
+	}
 	c, _ = js.Next(ctx, "w1")
+	if c.ResumeSession != "sess-3" || c.Revision != j3.Revision || !strings.Contains(c.Prompt, "maks 2000 kredit") || !strings.Contains(c.Prompt, "ElevenLabs") {
+		t.Fatalf("continue claim: resume=%s rev=%s\n%s", c.ResumeSession, c.Revision, c.Prompt)
+	}
+	ap, err := os.ReadFile(filepath.Join(root, "Randomly Logical", "episodes", "EP001-kulkas", "handoff", "APPROVALS.md"))
+	if err != nil || !strings.Contains(string(ap), "maks 2000 kredit") {
+		t.Fatalf("APPROVALS.md: %v %s", err, ap)
+	}
 	os.MkdirAll(filepath.Join(filepath.Dir(dir), "r0002"), 0o755)
 	os.WriteFile(filepath.Join(filepath.Dir(dir), "r0002", "p.mp4"), []byte("v"), 0o644)
 	js.Finish(ctx, c.ID, jobs.FinishInput{Status: "ok", Summary: summary})
