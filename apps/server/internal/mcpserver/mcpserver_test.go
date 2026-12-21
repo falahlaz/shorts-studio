@@ -1,18 +1,22 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/falahlaz/shorts-studio/apps/server/internal/db"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/importer"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/review"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -127,6 +131,74 @@ func TestEndToEndNewestProtocol(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "publish", "captions.json")); err != nil {
 		t.Fatal(err)
+	}
+	for _, code := range []string{"EP016", "EP017"} {
+		base := filepath.Join(root, "Randomly Logical", "deliverables", code+"-lama-final")
+		if err := os.MkdirAll(base, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(base, "master.mp4"), []byte(code), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := importer.Run(ctx, d, eps); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"EP016", "EP017"} {
+		args := with("code", code, "platform", "youtube", "title", code, "description", "Caption "+code)
+		if txt, isErr := call("save_publish_package", args); isErr {
+			t.Fatalf("%s publish: %s", code, txt)
+		}
+		if txt, isErr := call("save_file", with("code", code, "filename", "thumbnail.png", "file", fileArg(files.URL+"/story.png"))); isErr {
+			t.Fatalf("%s thumbnail: %s", code, txt)
+		}
+	}
+	for _, code := range []string{"EP016", "EP017"} {
+		txt, isErr := call("get_episode", with("code", code))
+		var detail episode.Detail
+		if isErr || json.Unmarshal([]byte(txt), &detail) != nil {
+			t.Fatalf("%s detail: %s", code, txt)
+		}
+		publishDir := "publish/" + code + "/"
+		if !detail.Legacy || detail.Stage != "published" || detail.Thumbnail != publishDir+"thumbnail.png" {
+			t.Fatalf("%s stage = %s, thumbnail = %q", code, detail.Stage, detail.Thumbnail)
+		}
+		if len(detail.Publish) != 1 || detail.Publish[0].Description != "Caption "+code {
+			t.Fatalf("%s publish = %+v", code, detail.Publish)
+		}
+		if len(detail.Files) != 3 || len(detail.Revisions) != 1 {
+			t.Fatalf("%s files = %+v, revisions = %+v", code, detail.Files, detail.Revisions)
+		}
+		otherCode := "EP017"
+		if code == "EP017" {
+			otherCode = "EP016"
+		}
+		if _, err := eps.Open(detail.Episode, "publish/"+otherCode+"/thumbnail.png"); err == nil {
+			t.Fatalf("%s could open %s's thumbnail", code, otherCode)
+		}
+		for _, name := range []string{"thumbnail.png", "captions.json"} {
+			if !slices.ContainsFunc(detail.Files, func(f episode.File) bool {
+				return f.RelPath == publishDir+name && f.Area == "publish" && f.Revision == ""
+			}) {
+				t.Fatalf("%s missing indexed %s", code, name)
+			}
+		}
+		thumb, err := eps.Open(detail.Episode, detail.Thumbnail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(thumb); err != nil || !bytes.Equal(got, pngBytes) {
+			t.Fatalf("%s thumbnail read: %v, matching bytes: %t", code, err, bytes.Equal(got, pngBytes))
+		}
+		captions, err := os.ReadFile(filepath.Join(root, detail.Dir, publishDir, "captions.json"))
+		var mirror []episode.PublishPackage
+		if err != nil || json.Unmarshal(captions, &mirror) != nil || !slices.Equal(mirror, detail.Publish) {
+			t.Fatalf("%s captions mirror = %s, read error: %v", code, captions, err)
+		}
+		master, err := os.ReadFile(filepath.Join(root, detail.Dir, code+"-lama-final", "master.mp4"))
+		if err != nil || string(master) != code {
+			t.Fatalf("%s historical master = %q, read error: %v", code, master, err)
+		}
 	}
 
 	if r, _ := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader("{}")); r.StatusCode != 401 {
