@@ -63,8 +63,13 @@ func (s *Service) SetPublication(ctx context.Context, e Episode, platform, statu
 	return nil
 }
 
-// PublisherQueue lists episodes in distribution with a pending platform for
-// the given assignee (or anyone when userID is 0), plus recently published.
+// InPublishQueue reports whether an episode has entered platform distribution.
+func (e Episode) InPublishQueue() bool {
+	return (e.Stage == "distribution" || e.Stage == "published") && (!e.Legacy || len(e.Publications) > 0)
+}
+
+// PublisherQueue lists episodes in distribution and completed episodes with
+// platform tracking.
 func (s *Service) PublisherQueue(ctx context.Context) ([]Episode, error) {
 	all, err := s.List(ctx, ListFilter{})
 	if err != nil {
@@ -72,7 +77,7 @@ func (s *Service) PublisherQueue(ctx context.Context) ([]Episode, error) {
 	}
 	out := []Episode{}
 	for _, e := range all {
-		if !e.Legacy && (e.Stage == "distribution" || e.Stage == "published") {
+		if e.InPublishQueue() {
 			out = append(out, e)
 		}
 	}
@@ -80,10 +85,13 @@ func (s *Service) PublisherQueue(ctx context.Context) ([]Episode, error) {
 }
 
 // SetLegacyStage marks an imported episode as still in review or published.
-// Legacy episodes have no jobs or platform slots, so only these two apply.
+// Once platform tracking starts, publication records drive the stage.
 func (s *Service) SetLegacyStage(ctx context.Context, e Episode, stage, actor string) error {
 	if !e.Legacy {
 		return errors.New("hanya untuk episode lama")
+	}
+	if len(e.Publications) > 0 {
+		return errors.New("ubah status tayang lewat platform distribusi")
 	}
 	if stage != "review" && stage != "published" {
 		return errors.New("status harus review atau published")

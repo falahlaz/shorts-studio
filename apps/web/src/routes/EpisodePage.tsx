@@ -95,6 +95,7 @@ function EpisodeView({ e }: { e: EpisodeDetail }) {
       )}
 
       <NextAction e={e} />
+      {e.legacy && e.publications.length > 0 && <PublicationsCard e={e} />}
 
       <Card className="overflow-hidden">
         <Tabs
@@ -179,7 +180,7 @@ function NextAction({ e }: { e: EpisodeDetail }) {
           />
         ) : null}
         <p className="flex-1 text-sm text-muted">
-          Episode lama: hanya bisa dilihat, Codex tidak dijalankan dari sini. File tetap di{' '}
+          Aset episode lama disimpan di{' '}
           <span className="font-mono text-xs">{e.dir}</span>.
         </p>
         <div className="flex flex-wrap gap-2">
@@ -188,13 +189,15 @@ function NextAction({ e }: { e: EpisodeDetail }) {
               Putar revisi
             </Button>
           )}
-          <Button
-            variant="ghost"
-            disabled={legacyStage.isPending}
-            onClick={() => legacyStage.mutate(e.stage === 'published' ? 'review' : 'published')}
-          >
-            {e.stage === 'published' ? 'Tandai belum tayang' : 'Tandai sudah tayang'}
-          </Button>
+          {e.publications.length === 0 && (
+            <Button
+              variant="ghost"
+              disabled={legacyStage.isPending}
+              onClick={() => legacyStage.mutate(e.stage === 'published' ? 'review' : 'published')}
+            >
+              {e.stage === 'published' ? 'Tandai belum tayang' : 'Tandai sudah tayang'}
+            </Button>
+          )}
         </div>
         <ErrorText error={legacyStage.error} />
       </Card>

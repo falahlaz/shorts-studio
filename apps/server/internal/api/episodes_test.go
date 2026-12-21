@@ -2,11 +2,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -17,6 +20,7 @@ import (
 	"github.com/falahlaz/shorts-studio/apps/server/internal/db"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/events"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/importer"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/jobs"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/review"
 )
@@ -95,6 +99,81 @@ func TestPublisherSeesOnlyDistribution(t *testing.T) {
 	}
 	if r := post(t, ts.URL+"/api/episodes/"+id+"/jobs", `{"kind":"produce"}`, pub); r.StatusCode != 403 {
 		t.Fatalf("publisher start job = %d", r.StatusCode)
+	}
+}
+
+func TestPublisherQueueIncludesTrackedLegacyEpisodes(t *testing.T) {
+	ts, eps, root := newFullServer(t)
+	ctx := context.Background()
+	pub := login(t, ts, "evira", "another-long-secret")
+	deliverables := filepath.Join(root, "Randomly Logical", "deliverables")
+	for _, rel := range []string{"EP015-lama-final/master.mp4", "EP016-lama-final/master.mp4", "EP016-lama/preview.mp4", "EP019-lama/preview.mp4"} {
+		path := filepath.Join(deliverables, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(rel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := importer.Run(ctx, eps.DB, eps); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"EP016", "EP019"} {
+		e, err := eps.Find(ctx, episode.DefaultChannel, code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eps.DB.ExecContext(ctx, `INSERT INTO publications (episode_id, platform, status)
+			VALUES (?, 'youtube', 'published'), (?, 'tiktok', 'pending'), (?, 'facebook', 'pending')`, e.ID, e.ID, e.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := eps.SetStage(ctx, e.ID, "distribution"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", ts.URL+"/api/publish/queue", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(pub)
+	queue, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queue.Body.Close()
+	var rows []episode.Episode
+	if queue.StatusCode != 200 || json.NewDecoder(queue.Body).Decode(&rows) != nil {
+		t.Fatalf("publisher queue status = %d", queue.StatusCode)
+	}
+	if len(rows) != 2 || !slices.ContainsFunc(rows, func(e episode.Episode) bool { return e.Code == "EP016" && e.Stage == "distribution" }) {
+		t.Fatalf("unexpected publisher queue: %+v", rows)
+	}
+	for _, e := range rows {
+		base := fmt.Sprintf("%s/api/episodes/%d", ts.URL, e.ID)
+		if r := get(t, base, pub); r.StatusCode != 200 {
+			t.Fatalf("%s detail status = %d", e.Code, r.StatusCode)
+		}
+		if e.PosterVideo == "" {
+			t.Fatalf("%s missing playable video", e.Code)
+		}
+		if r := get(t, base+"/file?path="+url.QueryEscape(e.PosterVideo), pub); r.StatusCode != 200 {
+			t.Fatalf("%s video status = %d", e.Code, r.StatusCode)
+		}
+		for _, inaccessible := range []string{"EP015-lama-final/master.mp4", "EP016-lama/preview.mp4"} {
+			if r := get(t, base+"/file?path="+url.QueryEscape(inaccessible), pub); r.StatusCode != 404 {
+				t.Fatalf("%s can open %q: status %d", e.Code, inaccessible, r.StatusCode)
+			}
+		}
+		for _, platform := range []string{"tiktok", "facebook"} {
+			if r := post(t, base+"/publications/"+platform, `{"status":"published"}`, pub); r.StatusCode != 200 {
+				t.Fatalf("%s mark %s = %d", e.Code, platform, r.StatusCode)
+			}
+		}
+		updated, err := eps.GetByID(ctx, e.ID)
+		if err != nil || updated.Stage != "published" || slices.ContainsFunc(updated.Publications, func(p episode.Publication) bool { return p.Status != "published" }) {
+			t.Fatalf("%s publication state after uploads = %+v, err = %v", e.Code, updated, err)
+		}
 	}
 }
 
