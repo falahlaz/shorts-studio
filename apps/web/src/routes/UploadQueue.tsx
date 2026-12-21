@@ -41,7 +41,7 @@ export function UploadQueue() {
         </Card>
       )}
       {todo.map((e) => (
-        <UploadCard key={e.id} e={e} platforms={platforms} defaultOpen />
+        <UploadCard key={e.id} e={e} platforms={platforms} />
       ))}
       {done.length > 0 && (
         <section className="mt-4 flex flex-col gap-3">
@@ -55,8 +55,8 @@ export function UploadQueue() {
   )
 }
 
-function UploadCard({ e, platforms, defaultOpen }: { e: Episode; platforms: Platform[]; defaultOpen?: boolean }) {
-  const [open, setOpen] = useState(!!defaultOpen)
+function UploadCard({ e, platforms }: { e: Episode; platforms: Platform[] }) {
+  const [open, setOpen] = useState(false)
   const d = useQuery({ queryKey: ['episode', e.id], queryFn: () => api.episode(e.id), enabled: open })
   const detail = d.data
   const video = detail?.media.find((m) => m.revision === 'final')?.video ?? (e.legacy ? detail?.poster_video : undefined)
