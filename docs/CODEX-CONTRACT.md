@@ -7,12 +7,22 @@ Worker (`apps/server/cmd/worker`) jalan di host sebagai unit systemd `--user`, b
 Job baru (`produce`):
 
 ```
-codex exec --json --skip-git-repo-check -C <workdir> -s workspace-write --add-dir <folder episode> \
+codex exec --json --skip-git-repo-check -C <workdir> --add-dir <folder episode> \
   -o <last.json> --output-schema <schema.json> --approve-for-me \
   -c sandbox_workspace_write.network_access=true -
 ```
 
-Revisi dan final memakai `codex exec resume <session>` dari job sukses terakhir, supaya Codex ingat konteks produksinya. Prompt dikirim lewat stdin. `CODEX_EXTRA_ARGS` (env worker) mengganti dua flag terakhir kalau perlu.
+`--approve-for-me` sudah memakai sandbox workspace-write, jadi tidak boleh digabung dengan `-s`.
+
+Revisi dan final memakai `codex exec resume <session>` dari job sukses terakhir, supaya Codex ingat konteks produksinya. `resume` tidak menerima `--approve-for-me`, `-s`, `-C`, maupun `--add-dir`, jadi sandbox diatur lewat config:
+
+```
+codex exec resume --json --skip-git-repo-check -o <last.json> --output-schema <schema.json> \
+  -c 'sandbox_workspace_write.writable_roots=["<folder episode>"]' -c 'sandbox_mode="workspace-write"' \
+  -c sandbox_workspace_write.network_access=true -c 'approval_policy="never"' <session> -
+```
+
+Prompt dikirim lewat stdin. Env worker `CODEX_EXTRA_ARGS` dan `CODEX_RESUME_ARGS` mengganti flag tambahan masing-masing.
 
 - `workdir` per channel: kolom `channels.workdir`, default root channel. Randomly Logical = `Randomly Logical/shorts-studio` (repo dengan AGENTS.md).
 - Timeout 90 menit; dibatalkan dari web → SIGTERM ke process group Codex.
