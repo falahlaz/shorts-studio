@@ -15,6 +15,13 @@ var (
 	legacyEPRe = regexp.MustCompile(`^EP(\d{3})`)
 )
 
+func publishDir(e Episode) string {
+	if e.Legacy {
+		return "publish/" + e.Code
+	}
+	return "publish"
+}
+
 // Allowed extensions per kind of write.
 var (
 	TextExts  = map[string]bool{".md": true, ".txt": true, ".json": true}

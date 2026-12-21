@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/falahlaz/shorts-studio/apps/server/internal/events"
@@ -30,9 +31,10 @@ var ErrNotFound = errors.New("episode tidak ditemukan")
 const DefaultChannel = "randomly-logical"
 
 type Service struct {
-	DB          *sql.DB
-	ContentRoot string
-	Events      *events.Broker // optional; live updates for the web app
+	DB           *sql.DB
+	ContentRoot  string
+	Events       *events.Broker // optional; live updates for the web app
+	legacyScanMu sync.Mutex
 }
 
 type Episode struct {
@@ -51,7 +53,7 @@ type Episode struct {
 	Legacy          bool          `json:"legacy"`
 	CreatedAt       string        `json:"created_at"`
 	UpdatedAt       string        `json:"updated_at"`
-	Thumbnail       string        `json:"thumbnail,omitempty"` // rel path inside the episode dir
+	Thumbnail       string        `json:"thumbnail,omitempty"`    // rel path inside the episode dir
 	PosterVideo     string        `json:"poster_video,omitempty"` // newest video, for a frame when there is no thumbnail
 	MissingHandoff  []string      `json:"missing_handoff"`
 	Publications    []Publication `json:"publications"`
@@ -344,6 +346,7 @@ func (s *Service) decorate(ctx context.Context, e *Episode) error {
 		return err
 	}
 	var best []File
+	publishPrefix := publishDir(*e) + "/"
 	for rows.Next() {
 		var p, kind, label string
 		rows.Scan(&p, &kind, &label)
@@ -351,7 +354,8 @@ func (s *Service) decorate(ctx context.Context, e *Episode) error {
 		if kind == "video" && label != "" {
 			best = append(best, File{RelPath: p, Kind: kind, Revision: label})
 		}
-		if e.Thumbnail == "" && strings.HasPrefix(p, "publish/thumbnail.") {
+		name, inPublish := strings.CutPrefix(p, publishPrefix)
+		if e.Thumbnail == "" && kind == "image" && inPublish && strings.HasPrefix(name, "thumbnail.") && !strings.Contains(name, "/") {
 			e.Thumbnail = p
 		}
 	}
@@ -462,17 +466,10 @@ func (s *Service) Detail(ctx context.Context, id int64) (Detail, error) {
 		d.Revisions = append(d.Revisions, r)
 	}
 	rrows.Close()
-	prows, err := s.DB.QueryContext(ctx, `SELECT platform, title, description, hashtags, updated_at FROM publish_packages WHERE episode_id = ?
-		ORDER BY CASE platform WHEN 'youtube' THEN 0 WHEN 'tiktok' THEN 1 ELSE 2 END`, id)
+	d.Publish, err = publishPackages(ctx, s.DB, id)
 	if err != nil {
 		return d, err
 	}
-	for prows.Next() {
-		var p PublishPackage
-		prows.Scan(&p.Platform, &p.Title, &p.Description, &p.Hashtags, &p.UpdatedAt)
-		d.Publish = append(d.Publish, p)
-	}
-	prows.Close()
 	d.Media = []Media{}
 	for _, r := range d.Revisions {
 		d.Media = append(d.Media, MediaFor(d.Files, r.Label))
@@ -482,6 +479,26 @@ func (s *Service) Detail(ctx context.Context, id int64) (Detail, error) {
 	}
 	d.Activity, err = s.Activity(ctx, &id, 30)
 	return d, err
+}
+
+func publishPackages(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, id int64) ([]PublishPackage, error) {
+	rows, err := q.QueryContext(ctx, `SELECT platform, title, description, hashtags, updated_at FROM publish_packages WHERE episode_id = ?
+		ORDER BY CASE platform WHEN 'youtube' THEN 0 WHEN 'tiktok' THEN 1 ELSE 2 END`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	packages := []PublishPackage{}
+	for rows.Next() {
+		var p PublishPackage
+		if err := rows.Scan(&p.Platform, &p.Title, &p.Description, &p.Hashtags, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		packages = append(packages, p)
+	}
+	return packages, rows.Err()
 }
 
 // WriteFile stores a file in area (handoff or publish) and re-indexes the episode.
@@ -496,6 +513,9 @@ func (s *Service) WriteFile(ctx context.Context, e Episode, area, name string, d
 		return "", errors.New("file kosong")
 	}
 	rel := area + "/" + name
+	if area == "publish" {
+		rel = publishDir(e) + "/" + name
+	}
 	p, err := within(s.abs(e), rel)
 	if err != nil {
 		return "", err
@@ -514,7 +534,7 @@ func (s *Service) WriteFile(ctx context.Context, e Episode, area, name string, d
 }
 
 // SavePublish upserts one platform's caption package and mirrors all
-// packages to publish/captions.json.
+// packages to captions.json in the episode's publish directory.
 func (s *Service) SavePublish(ctx context.Context, e Episode, p PublishPackage, actor string) error {
 	ok := false
 	for _, x := range Platforms {
@@ -526,21 +546,38 @@ func (s *Service) SavePublish(ctx context.Context, e Episode, p PublishPackage, 
 	if len(p.Title) > 300 || len(p.Description) > 6000 || len(p.Hashtags) > 1000 {
 		return errors.New("judul/deskripsi/hashtag terlalu panjang")
 	}
-	if _, err := s.DB.ExecContext(ctx, `INSERT INTO publish_packages (episode_id, platform, title, description, hashtags, updated_at)
+	path, err := within(s.abs(e), publishDir(e)+"/captions.json")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO publish_packages (episode_id, platform, title, description, hashtags, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(episode_id, platform) DO UPDATE SET title = excluded.title,
 		description = excluded.description, hashtags = excluded.hashtags, updated_at = excluded.updated_at`,
 		e.ID, p.Platform, strings.TrimSpace(p.Title), strings.TrimSpace(p.Description), strings.TrimSpace(p.Hashtags), now()); err != nil {
 		return err
 	}
-	d, err := s.Detail(ctx, e.ID)
+	packages, err := publishPackages(ctx, tx, e.ID)
 	if err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(d.Publish, "", "  ")
-	if err := writeAtomic(filepath.Join(s.abs(e), "publish", "captions.json"), b); err != nil {
+	b, _ := json.MarshalIndent(packages, "", "  ")
+	if err := writeAtomic(path, b); err != nil {
 		return err
 	}
-	s.Scan(ctx, e.ID)
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if err := s.Scan(ctx, e.ID); err != nil {
+		return err
+	}
 	s.Log(ctx, &e.ID, actor, "publish.saved", map[string]any{"platform": p.Platform})
 	return nil
 }
@@ -636,6 +673,16 @@ func (s *Service) Open(e Episode, rel string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if e.Legacy {
+		cleanRel, err := filepath.Rel(s.abs(e), p)
+		if err != nil {
+			return "", err
+		}
+		cleanRel = filepath.ToSlash(cleanRel)
+		if strings.HasPrefix(cleanRel, "publish/") && !strings.HasPrefix(cleanRel, publishDir(e)+"/") {
+			return "", ErrNotFound
+		}
+	}
 	// Refuse symlinks that point outside the episode folder.
 	real, err := filepath.EvalSymlinks(p)
 	if err != nil {
@@ -653,13 +700,12 @@ func writeAtomic(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	defer os.Remove(tmp.Name())
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		os.Remove(tmp.Name())
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
 		return err
 	}
 	os.Chmod(tmp.Name(), 0o644)

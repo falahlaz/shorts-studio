@@ -8,6 +8,7 @@ import (
 
 	"github.com/falahlaz/shorts-studio/apps/server/internal/db"
 	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
+	"github.com/falahlaz/shorts-studio/apps/server/internal/importer"
 )
 
 func setup(t *testing.T) (*episode.Service, string) {
@@ -131,6 +132,36 @@ func TestUploadLinkOneUse(t *testing.T) {
 	}
 	if episode.AreaFor("thumbnail.png") != "publish" || episode.AreaFor("storyboard.png") != "handoff" {
 		t.Fatal("AreaFor")
+	}
+}
+
+func TestSaveLegacyPublishRollsBackOnWriteFailure(t *testing.T) {
+	s, root := setup(t)
+	ctx := context.Background()
+	if _, err := importer.Run(ctx, s.DB, s); err != nil {
+		t.Fatal(err)
+	}
+	e, err := s.Find(ctx, episode.DefaultChannel, "EP019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := episode.PublishPackage{Platform: "youtube", Description: "caption"}
+	mirror := filepath.Join(root, e.Dir, "publish", e.Code, "captions.json")
+	if err := os.MkdirAll(mirror, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SavePublish(ctx, e, p, "test"); err == nil {
+		t.Fatal("save succeeded with a directory in place of captions.json")
+	}
+	d, err := s.Detail(ctx, e.ID)
+	if err != nil || len(d.Publish) != 0 {
+		t.Fatalf("failed save left publish packages %+v, detail error: %v", d.Publish, err)
+	}
+	if err := os.Remove(mirror); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SavePublish(ctx, e, p, "test"); err != nil {
+		t.Fatalf("retry: %v", err)
 	}
 }
 

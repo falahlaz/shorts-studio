@@ -35,10 +35,13 @@ func (s *Service) Scan(ctx context.Context, id int64) error {
 		return err
 	}
 	root := s.abs(e)
-	// Legacy episodes point at deliverables/; only folders named after the
-	// code belong to them, one revision per folder.
+	// Legacy episodes share deliverables/ and have one revision per historical
+	// folder. Their new distribution files live under publish/<code>/.
 	var legacy map[string]string
 	if e.Legacy {
+		// Keep overlapping legacy uploads from committing stale file lists.
+		s.legacyScanMu.Lock()
+		defer s.legacyScanMu.Unlock()
 		entries, _ := os.ReadDir(root)
 		var names []string
 		for _, en := range entries {
@@ -48,6 +51,7 @@ func (s *Service) Scan(ctx context.Context, id int64) error {
 		}
 		legacy = LegacyLabels(names)
 	}
+	publish := publishDir(e)
 	var files []scanned
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -62,17 +66,27 @@ func (s *Service) Scan(ctx context.Context, id int64) error {
 		}
 		rel, _ := filepath.Rel(root, p)
 		rel = filepath.ToSlash(rel)
+		top, _, nested := strings.Cut(rel, "/")
+		inPublish := strings.HasPrefix(rel, publish+"/")
 		if d.IsDir() {
-			if legacy != nil && p != root && !strings.Contains(rel, "/") && legacy[rel] == "" {
-				return filepath.SkipDir
+			if legacy != nil && p != root {
+				if top == "publish" && nested && rel != publish && !inPublish {
+					return filepath.SkipDir
+				}
+				if top != "publish" && legacy[top] == "" {
+					return filepath.SkipDir
+				}
 			}
 			if strings.Count(rel, "/") >= 4 {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if legacy != nil && !strings.Contains(rel, "/") {
+		if legacy != nil && !nested {
 			return nil // loose files in deliverables/ belong to no episode
+		}
+		if legacy != nil && top == "publish" && !inPublish {
+			return nil
 		}
 		if rel == "episode.json" || !d.Type().IsRegular() {
 			return nil
@@ -84,13 +98,15 @@ func (s *Service) Scan(ctx context.Context, id int64) error {
 		parts := strings.Split(rel, "/")
 		f := scanned{rel: rel, kind: kindOf(name), size: info.Size(), mtime: info.ModTime().UTC().Format(time.RFC3339), area: "other"}
 		switch {
+		case inPublish:
+			f.area = "publish"
 		case legacy != nil:
 			f.revision = legacy[parts[0]]
 			f.area = "review"
 			if strings.HasPrefix(f.revision, "final") {
 				f.area = "final"
 			}
-		case parts[0] == "handoff" || parts[0] == "publish":
+		case parts[0] == "handoff":
 			f.area = parts[0]
 		case parts[0] == "review":
 			f.area = "review"
