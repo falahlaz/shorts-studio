@@ -49,3 +49,7 @@ Server menambahkan footer kontrak: folder episode (path relatif dari workdir), f
 ## Yang dibaca dari folder
 
 Scanner (tiap 2 menit, setelah tiap job, dan tombol pindai ulang): video terbesar/bernama `master`/`final`/`preview` jadi video revisi; `*contact-sheet*` jadi contact sheet; `*.md` di level atas jadi laporan; `*.zip` jadi ZIP review. Tahap hanya maju, tidak pernah mundur karena scan.
+
+## Persetujuan (needs_approval)
+
+Kalau Codex selesai dengan `needs_approval`, owner menjawab di kartu job (**Setujui & lanjutkan**). Jawabannya ditambahkan ke `handoff/APPROVALS.md` dan dihitung sebagai otorisasi tertulis. Lalu job baru (`continue_of`) melanjutkan sesi Codex yang sama dengan pertanyaan dan jawaban itu, menulis ke revisi yang sama. **Ulangi dari awal** tetap tersedia kalau mau mulai dari nol.

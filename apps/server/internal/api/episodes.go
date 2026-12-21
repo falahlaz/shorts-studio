@@ -55,6 +55,7 @@ func (s *Server) episodeRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/jobs/{id}/events", owner(s.jobEvents))
 	mux.Handle("POST /api/jobs/{id}/cancel", owner(s.cancelJob))
 	mux.Handle("POST /api/jobs/{id}/retry", owner(s.retryJob))
+	mux.Handle("POST /api/jobs/{id}/continue", owner(s.continueJob))
 
 	mux.Handle("GET /api/publish/queue", anyone(s.publishQueue))
 	mux.Handle("GET /api/activity", owner(s.activity))
@@ -436,6 +437,27 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	j, err := s.Jobs.Retry(r.Context(), id, actor(r))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, j)
+}
+
+func (s *Server) continueJob(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var in struct {
+		Answer string `json:"answer"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "body tidak valid")
+		return
+	}
+	j, err := s.Jobs.Continue(r.Context(), id, in.Answer, actor(r))
 	if err != nil {
 		fail(w, err)
 		return

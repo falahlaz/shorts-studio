@@ -293,6 +293,22 @@ func (s *Service) buildClaim(ctx context.Context, j Job) (*Claim, error) {
 	relToWork = filepath.ToSlash(relToWork)
 	c := &Claim{Job: j, EpisodeDir: e.Dir, Workdir: wd, OutputSchema: OutputSchema, TimeoutMinutes: 90}
 	var body string
+	var contOf sql.NullInt64
+	var answer string
+	s.DB.QueryRowContext(ctx, `SELECT continue_of, COALESCE(answer,'') FROM jobs WHERE id = ?`, j.ID).Scan(&contOf, &answer)
+	if contOf.Valid {
+		var asked string
+		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(attention_reason,''), COALESCE(codex_session,'') FROM jobs WHERE id = ?`,
+			contOf.Int64).Scan(&asked, &c.ResumeSession); err != nil {
+			return nil, err
+		}
+		body = fmt.Sprintf("The owner answered what you asked at the end of job %d.\n\nYou asked:\n%s\n\nOwner's answer:\n%s\n\n"+
+			"The answer is also recorded in %s/handoff/APPROVALS.md and counts as written authorization for what it approves. "+
+			"Continue the same task from where you stopped, within what the owner approved. Do not redo work that is already done.",
+			contOf.Int64, asked, answer, relToWork)
+		c.Prompt = body + "\n\n" + contractFooter(e, relToWork, j)
+		return c, nil
+	}
 	switch j.Kind {
 	case "produce":
 		b, err := os.ReadFile(filepath.Join(s.Episodes.Abs(e), "handoff", "CODEX_PROMPT.md"))
@@ -503,6 +519,86 @@ func (s *Service) Retry(ctx context.Context, id int64, actor string) (Job, error
 		s.DB.ExecContext(ctx, `UPDATE revision_prompts SET status = 'draft' WHERE id = ?`, *j.PromptID)
 	}
 	return s.Enqueue(ctx, e, j.Kind, j.PromptID, actor)
+}
+
+// Continue answers a run that stopped with needs_approval: the answer is
+// recorded in handoff/APPROVALS.md and the same Codex session resumes with
+// it, writing into the same revision.
+func (s *Service) Continue(ctx context.Context, id int64, answer, actor string) (Job, error) {
+	answer = strings.TrimSpace(answer)
+	if answer == "" {
+		return Job{}, errors.New("jawaban kosong")
+	}
+	if len(answer) > 8000 {
+		return Job{}, errors.New("jawaban terlalu panjang (maks 8000 karakter)")
+	}
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return Job{}, err
+	}
+	if j.Status != "needs_attention" {
+		return Job{}, errors.New("hanya job yang menunggu persetujuan yang bisa dilanjutkan")
+	}
+	var session string
+	s.DB.QueryRowContext(ctx, `SELECT COALESCE(codex_session,'') FROM jobs WHERE id = ?`, id).Scan(&session)
+	if session == "" {
+		return Job{}, errors.New("sesi Codex job ini tidak tersimpan; pakai Ulangi")
+	}
+	var newer int
+	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE episode_id = ? AND id > ?`, j.EpisodeID, id).Scan(&newer)
+	if newer > 0 {
+		return Job{}, errors.New("sudah ada job yang lebih baru untuk episode ini")
+	}
+	e, err := s.Episodes.GetByID(ctx, j.EpisodeID)
+	if err != nil {
+		return Job{}, err
+	}
+	if err := s.recordApproval(ctx, e, j, answer, actor); err != nil {
+		return Job{}, fmt.Errorf("simpan APPROVALS.md: %w", err)
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO jobs (episode_id, kind, prompt_id, revision_label, requested_by, continue_of, answer) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		e.ID, j.Kind, j.PromptID, j.Revision, actor, id, answer)
+	if err != nil {
+		return Job{}, err
+	}
+	nid, _ := res.LastInsertId()
+	stage := map[string]string{"produce": "production", "revise": "production", "final": "final_render"}[j.Kind]
+	if _, err := tx.ExecContext(ctx, `UPDATE episodes SET stage = ?, needs_attention = 0, attention_reason = NULL, updated_at = ? WHERE id = ?`, stage, now(), e.ID); err != nil {
+		return Job{}, err
+	}
+	if j.PromptID != nil {
+		tx.ExecContext(ctx, `UPDATE revision_prompts SET status = 'queued' WHERE id = ?`, *j.PromptID)
+	}
+	if err := tx.Commit(); err != nil {
+		return Job{}, err
+	}
+	s.Episodes.Log(ctx, &e.ID, actor, "job.queued", map[string]any{"job_id": nid, "kind": j.Kind, "revision": j.Revision, "continue_of": id})
+	nj, err := s.Get(ctx, nid)
+	if err == nil {
+		s.Events.Publish("job.updated", nj)
+	}
+	return nj, err
+}
+
+func (s *Service) recordApproval(ctx context.Context, e episode.Episode, j Job, answer, actor string) error {
+	p := filepath.Join(s.Episodes.Abs(e), "handoff", "APPROVALS.md")
+	old, _ := os.ReadFile(p)
+	if len(old) == 0 {
+		old = []byte("# Approvals\n\nOwner answers to Codex requests. Each entry is written authorization for what it approves.\n")
+	}
+	who := actor
+	if who == "" {
+		who = "owner"
+	}
+	entry := fmt.Sprintf("\n## %s · job #%d (%s %s) · %s\n\n**Codex asked:** %s\n\n**Answer:**\n\n%s\n",
+		time.Now().Format("2006-01-02 15:04 MST"), j.ID, j.Kind, j.Revision, who, strings.TrimSpace(j.AttentionReason), answer)
+	_, err := s.Episodes.WriteFile(ctx, e, "handoff", "APPROVALS.md", append(old, entry...), episode.TextExts, actor)
+	return err
 }
 
 // ReapStale fails running jobs whose worker stopped sending heartbeats.
