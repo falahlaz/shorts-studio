@@ -54,7 +54,7 @@ type finish struct {
 
 type worker struct {
 	base, token, root, codex, id string
-	extra                        []string
+	extra, resumeExtra           []string
 	hc                           *http.Client
 }
 
@@ -70,9 +70,12 @@ func main() {
 		id:    "worker@" + host,
 		hc:    &http.Client{Timeout: 30 * time.Second},
 	}
-	// Default: sandboxed writes with network (TTS, asset downloads) and
-	// automatic approval review. Override with CODEX_EXTRA_ARGS.
+	// New runs: --approve-for-me (implies the workspace-write sandbox, so no
+	// -s) with network for TTS and asset downloads. `exec resume` accepts
+	// neither --approve-for-me nor -s/--add-dir, so resumed runs set the
+	// sandbox through config and never ask for approval (exec cannot answer).
 	w.extra = strings.Fields(env("CODEX_EXTRA_ARGS", `--approve-for-me -c sandbox_workspace_write.network_access=true`))
+	w.resumeExtra = strings.Fields(env("CODEX_RESUME_ARGS", `-c sandbox_mode="workspace-write" -c sandbox_workspace_write.network_access=true -c approval_policy="never"`))
 	if w.token == "" {
 		fmt.Fprintln(os.Stderr, "STUDIO_WORKER_TOKEN is required")
 		os.Exit(2)
@@ -176,17 +179,7 @@ func (w *worker) exec(parent context.Context, c *claim, log *slog.Logger) finish
 	last := filepath.Join(tmp, "last.json")
 	os.WriteFile(schema, []byte(c.OutputSchema), 0o600)
 
-	var args []string
-	if c.ResumeSession != "" {
-		// resume keeps the session's cwd; sandbox and extra dirs go via config.
-		args = append([]string{"exec", "resume", "--json", "--skip-git-repo-check", "-o", last, "--output-schema", schema,
-			"-c", `sandbox_mode="workspace-write"`, "-c", fmt.Sprintf(`sandbox_workspace_write.writable_roots=[%q]`, epDir)}, w.extra...)
-		args = append(args, c.ResumeSession, "-")
-	} else {
-		args = append([]string{"exec", "--json", "--skip-git-repo-check", "-C", workdir, "-s", "workspace-write", "--add-dir", epDir,
-			"-o", last, "--output-schema", schema}, w.extra...)
-		args = append(args, "-")
-	}
+	args := codexArgs(c, workdir, epDir, last, schema, w.extra, w.resumeExtra)
 	timeout := time.Duration(max(c.TimeoutMinutes, 10)) * time.Minute
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
@@ -392,4 +385,17 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 	l.n -= len(q)
 	l.w.Write(q)
 	return len(p), nil
+}
+
+// codexArgs builds the command line; prompt comes from stdin ("-").
+func codexArgs(c *claim, workdir, epDir, last, schema string, extra, resumeExtra []string) []string {
+	if c.ResumeSession != "" {
+		args := []string{"exec", "resume", "--json", "--skip-git-repo-check", "-o", last, "--output-schema", schema,
+			"-c", fmt.Sprintf(`sandbox_workspace_write.writable_roots=[%q]`, epDir)}
+		args = append(args, resumeExtra...)
+		return append(args, c.ResumeSession, "-")
+	}
+	args := []string{"exec", "--json", "--skip-git-repo-check", "-C", workdir, "--add-dir", epDir, "-o", last, "--output-schema", schema}
+	args = append(args, extra...)
+	return append(args, "-")
 }
