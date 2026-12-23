@@ -147,6 +147,12 @@ export interface EpisodeDetail extends Episode {
   prompts?: Prompt[]
 }
 
+export interface CleanupReport {
+  bytes: number
+  shared_bytes: number
+  episodes: { id: number; code: string; bytes: number }[]
+}
+
 export interface Settings {
   public_url: string
   mcp_enabled: boolean
@@ -244,5 +250,7 @@ export const api = {
   publishQueue: () => request<Episode[]>('GET', '/api/publish/queue'),
   activity: () => request<Activity[]>('GET', '/api/activity'),
   importLegacy: () => request<{ added: string[]; skipped: string[] }>('POST', '/api/import-legacy'),
+  cleanupCheck: () => request<CleanupReport>('GET', '/api/cleanup'),
+  cleanupRun: () => request<CleanupReport>('POST', '/api/cleanup'),
   settings: () => request<Settings>('GET', '/api/settings'),
 }

@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Button, Card, ErrorText, Field, Input, Mono, StatusDot } from '@/components/ui'
 import { api } from '@/lib/api'
-import { agentLabel, ago } from '@/lib/format'
+import { agentLabel, ago, bytes } from '@/lib/format'
 
 export function SettingsPage() {
   const s = useQuery({ queryKey: ['settings'], queryFn: api.settings, refetchInterval: 15_000 })
@@ -31,6 +31,8 @@ export function SettingsPage() {
           <Mono>{s.data?.version}</Mono>
         </Row>
       </Card>
+
+      <CleanupCard />
 
       <Card className="flex flex-col gap-3 p-5">
         <h2 className="font-semibold">Episode lama</h2>
@@ -94,6 +96,50 @@ export function PasswordCard() {
           Simpan
         </Button>
       </form>
+    </Card>
+  )
+}
+
+/** Leftovers go automatically after a final render; this clears older episodes. */
+function CleanupCard() {
+  const check = useMutation({ mutationFn: api.cleanupCheck })
+  const run = useMutation({ mutationFn: api.cleanupRun, onSuccess: () => check.reset() })
+  const found = check.data
+  return (
+    <Card className="flex flex-col gap-3 p-5">
+      <h2 className="font-semibold">File sisa render</h2>
+      <p className="text-sm text-muted">
+        Dibersihkan otomatis setelah render final. Yang dihapus: cache Remotion, frame mentah, profil browser, audio antara, dan salinan ganda. Handoff, review,
+        final, publish, narasi, dan source tetap ada.
+      </p>
+      {found && (
+        <p className="text-sm">
+          {found.bytes === 0
+            ? 'Sudah bersih.'
+            : `Bisa dihapus ${bytes(found.bytes)}: ${[
+                ...(found.shared_bytes ? [`cache bersama ${bytes(found.shared_bytes)}`] : []),
+                ...found.episodes.map((e) => `${e.code} ${bytes(e.bytes)}`),
+              ].join(', ')}.`}
+        </p>
+      )}
+      {run.data && <p className="text-sm text-done">{bytes(run.data.bytes)} dibersihkan.</p>}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          disabled={check.isPending || run.isPending}
+          onClick={() => {
+            run.reset()
+            check.mutate()
+          }}
+        >
+          {check.isPending ? 'Menghitung…' : 'Cek ukuran'}
+        </Button>
+        {!!found?.bytes && (
+          <Button disabled={run.isPending} onClick={() => run.mutate()}>
+            {run.isPending ? 'Membersihkan…' : `Hapus ${bytes(found.bytes)}`}
+          </Button>
+        )}
+      </div>
+      <ErrorText error={check.error ?? run.error} />
     </Card>
   )
 }

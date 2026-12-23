@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
@@ -21,6 +22,8 @@ type Service struct {
 	DB       *sql.DB
 	Episodes *episode.Service
 	Events   *events.Broker
+
+	cleaning sync.Mutex // held while files are deleted; no job starts meanwhile
 }
 
 type Job struct {
@@ -263,6 +266,10 @@ func (s *Service) Next(ctx context.Context, workerID string, agents []string) (*
 		agents = []string{AgentCodex}
 	}
 	can, _ := json.Marshal(agents)
+	if !s.cleaning.TryLock() {
+		return nil, nil
+	}
+	defer s.cleaning.Unlock()
 	var running int
 	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'running'`).Scan(&running)
 	if running > 0 {
@@ -498,6 +505,9 @@ func (s *Service) Finish(ctx context.Context, id int64, in FinishInput) error {
 	s.Episodes.Log(ctx, &e.ID, j.Agent, "job."+status, map[string]any{"job_id": id, "kind": j.Kind, "reason": reason})
 	j, _ = s.Get(ctx, id)
 	s.Events.Publish("job.updated", j)
+	if status == "succeeded" && j.Kind == "final" && e.Stage == "final" {
+		s.cleanupFinal(ctx, e)
+	}
 	return nil
 }
 

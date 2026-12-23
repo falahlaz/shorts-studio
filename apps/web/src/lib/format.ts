@@ -119,6 +119,8 @@ export function activityText(a: Activity) {
       return `gagal: ${d.reason ?? ''}`
     case 'job.needs_attention':
       return `butuh keputusan: ${d.reason ?? ''}`
+    case 'episode.cleaned':
+      return `membersihkan ${bytes(Number(d.bytes))} file sisa render`
     case 'job.cancelled':
       return 'job dibatalkan'
     case 'job.cancel_requested':
