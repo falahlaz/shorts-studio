@@ -38,6 +38,8 @@ type Server struct {
 	Media    *media.Service
 
 	workerLast atomic.Int64 // unix seconds of the last worker poll
+	// agents the last worker poll said it can run
+	workerAgents atomic.Pointer[[]string]
 }
 
 // Routes registers the app routes on mux (MCP is mounted separately).

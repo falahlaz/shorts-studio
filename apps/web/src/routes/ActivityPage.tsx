@@ -21,7 +21,7 @@ export function ActivityPage() {
             return (
               <li key={a.id} className="flex flex-wrap gap-x-3 gap-y-0.5 border-b border-line py-2.5 text-sm">
                 <Mono className="w-28 shrink-0">{ago(a.ts)}</Mono>
-                <span className={cn('w-20 shrink-0 font-medium', a.actor === 'chatgpt' ? 'text-chatgpt' : a.actor === 'codex' ? 'text-running' : 'text-fg-soft')}>
+                <span className={cn('w-20 shrink-0 font-medium', a.actor === 'chatgpt' ? 'text-chatgpt' : a.actor === 'codex' || a.actor === 'claude' ? 'text-running' : 'text-fg-soft')}>
                   {actorName(a.actor)}
                 </span>
                 {e ? (

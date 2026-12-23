@@ -6,7 +6,7 @@ import (
 	"github.com/falahlaz/shorts-studio/apps/server/internal/episode"
 )
 
-// Status is the shape Codex must end with (enforced by --output-schema).
+// Status is the shape a run must end with (enforced by the agent CLI).
 type Status struct {
 	Status string `json:"status"` // ok, needs_approval, blocked
 	Reason string `json:"reason"`
@@ -19,7 +19,7 @@ type Status struct {
 	Notes           string  `json:"notes"`
 }
 
-// OutputSchema is passed to `codex exec --output-schema`.
+// OutputSchema is passed to `codex exec --output-schema` and `claude --json-schema`.
 const OutputSchema = `{
   "type": "object",
   "additionalProperties": false,
@@ -42,13 +42,19 @@ const OutputSchema = `{
   }
 }`
 
-// contractFooter tells Codex where to read and write and how to stop.
+// contractFooter tells the agent where to read and write and how to stop.
 func contractFooter(e episode.Episode, epDir string, j Job) string {
 	out := fmt.Sprintf("%s/review/%s/", epDir, j.Revision)
 	what := "the preview video (*.mp4, delivery speed), a contact sheet (*contact-sheet*.jpg), keyframes if useful, REVIEW.md, TECHNICAL-VALIDATION.md and LICENSING.md"
 	if j.Kind == "final" {
 		out = epDir + "/final/"
 		what = "the final master video (name it " + e.Code + "-master.mp4, 1080x1920), TECHNICAL-VALIDATION.md and LICENSING.md"
+	}
+	extra := ""
+	if j.Agent == AgentClaude {
+		extra = `
+- The handoff and the project docs may address "Codex": in this run that is you. Follow AGENTS.md, and open the project skills it points to (.agents/skills/*/SKILL.md) yourself; they are not preloaded.
+- Never ask for interactive approval, and do not leave work running in the background when you finish.`
 	}
 	return fmt.Sprintf(`---
 ## Shorts Studio run contract (%s, job %d, %s)
@@ -59,6 +65,6 @@ func contractFooter(e episode.Episode, epDir string, j Job) string {
 - Do not spend paid credits (ElevenLabs or any paid media) beyond what the handoff explicitly authorizes. If more is needed, stop and finish with status "needs_approval" and say exactly what needs approval.
 - Never publish or upload anything.
 - If something blocks you (missing input, broken tool), stop and finish with status "blocked" and the reason.
-- Finish with a final message that matches the provided JSON output schema.`,
-		e.Code, j.ID, j.Kind, epDir, epDir, out, what)
+- Finish with a final message that matches the provided JSON output schema.%s`,
+		e.Code, j.ID, j.Kind, epDir, epDir, out, what, extra)
 }

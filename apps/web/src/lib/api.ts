@@ -88,12 +88,14 @@ export interface Media {
 }
 
 export type JobStatus = 'queued' | 'running' | 'needs_attention' | 'succeeded' | 'failed' | 'cancelled'
+export type Agent = 'codex' | 'claude'
 export interface Job {
   id: number
   episode_id: number
   code: string
   title: string
   kind: 'produce' | 'revise' | 'final'
+  agent: Agent
   prompt_id?: number
   status: JobStatus
   attention_reason?: string
@@ -151,6 +153,7 @@ export interface Settings {
   mcp_url_hint: string
   worker_enabled: boolean
   worker_last_seen: string
+  worker_agents: Agent[]
   version: string
 }
 
@@ -213,12 +216,12 @@ export const api = {
     if (!res.ok) throw new ApiError(res.status, (data as { error?: string }).error ?? `HTTP ${res.status}`)
     return data as { path: string }
   },
-  startJob: (id: number, kind: Job['kind'], prompt_id?: number) =>
-    request<Job>('POST', `/api/episodes/${id}/jobs`, { kind, prompt_id }),
+  startJob: (id: number, kind: Job['kind'], agent: Agent, prompt_id?: number) =>
+    request<Job>('POST', `/api/episodes/${id}/jobs`, { kind, agent, prompt_id }),
   jobs: (episode?: number) => request<Job[]>('GET', `/api/jobs${q({ episode })}`),
   jobEvents: (id: number, after = 0) => request<JobEvent[]>('GET', `/api/jobs/${id}/events${q({ after })}`),
   cancelJob: (id: number) => request<void>('POST', `/api/jobs/${id}/cancel`),
-  retryJob: (id: number) => request<Job>('POST', `/api/jobs/${id}/retry`),
+  retryJob: (id: number, agent?: Agent) => request<Job>('POST', `/api/jobs/${id}/retry${q({ agent })}`),
   continueJob: (id: number, answer: string) => request<Job>('POST', `/api/jobs/${id}/continue`, { answer }),
 
   notes: (id: number, revision?: string) => request<Note[]>('GET', `/api/episodes/${id}/notes${q({ revision })}`),

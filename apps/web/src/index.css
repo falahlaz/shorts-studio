@@ -3,7 +3,7 @@
 @import '@fontsource-variable/geist-mono';
 
 /* Design tokens from the "Modern" artboards: colorless UI, color only carries meaning.
-   amber = needs you · mint = Codex running · violet = from ChatGPT · green = published. */
+   amber = needs you · mint = agent running · violet = from ChatGPT · green = published. */
 @theme {
   --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'Geist Mono Variable', ui-monospace, monospace;

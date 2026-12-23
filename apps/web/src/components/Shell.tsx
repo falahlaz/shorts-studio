@@ -19,7 +19,7 @@ export function Shell() {
 
   const nav = [
     { to: '/', label: 'Beranda', icon: Home, end: true },
-    { to: '/jobs', label: 'Antrean Codex', icon: ListOrdered, dot: running ? 'bg-running' : undefined },
+    { to: '/jobs', label: 'Antrean produksi', icon: ListOrdered, dot: running ? 'bg-running' : undefined },
     { to: '/upload', label: 'Siap upload', icon: Upload, dot: toUpload ? 'bg-done' : undefined },
     { to: '/activity', label: 'Aktivitas', icon: Activity },
     { to: '/settings', label: 'Pengaturan', icon: Settings },

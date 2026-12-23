@@ -5,9 +5,10 @@ import { Link, useNavigate } from 'react-router'
 import { CheckRow, episodePath } from '@/components/EpisodeBits'
 import { TextPreview } from '@/routes/EpisodePage'
 import { Button, CopyButton, Dialog, ErrorText, Mono, Segmented, Skeleton, Tabs, Textarea } from '@/components/ui'
-import { api, fileURL, posterURL, type EpisodeDetail, type Note, type Prompt } from '@/lib/api'
+import { api, fileURL, posterURL, type Agent, type EpisodeDetail, type Note, type Prompt } from '@/lib/api'
+import { AgentPicker, useAgent } from '@/components/AgentPicker'
 import { cn } from '@/lib/cn'
-import { ago, timecode } from '@/lib/format'
+import { agentLabel, ago, timecode } from '@/lib/format'
 import { useEpisodeFromRoute } from '@/lib/episode'
 import { useLiveSync } from '@/lib/live'
 
@@ -42,8 +43,9 @@ function Review({ e }: { e: EpisodeDetail }) {
   const qc = useQueryClient()
 
   const notes = useQuery({ queryKey: ['notes', e.id, rev], queryFn: () => api.notes(e.id, rev), enabled: !!rev })
+  const [agent, setAgent] = useAgent(e)
   const final = useMutation({
-    mutationFn: () => api.startJob(e.id, 'final'),
+    mutationFn: () => api.startJob(e.id, 'final', agent),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['episode', e.id] })
       navigate(episodePath(e))
@@ -110,6 +112,7 @@ function Review({ e }: { e: EpisodeDetail }) {
               <Download size={15} aria-hidden="true" /> ZIP review
             </a>
           )}
+          <AgentPicker value={agent} onChange={setAgent} />
           <Button
             variant="primary"
             className="h-[38px]"
@@ -160,7 +163,7 @@ function Review({ e }: { e: EpisodeDetail }) {
             </>
           ) : (
             <div className="flex flex-1 items-center justify-center text-sm text-subtle">
-              {queued ? 'Codex sedang menyiapkan preview…' : 'Belum ada preview untuk di-review.'}
+              {queued ? `${agentLabel[queued.agent]} sedang menyiapkan preview…` : 'Belum ada preview untuk di-review.'}
             </div>
           )}
           {revision && (
@@ -178,7 +181,7 @@ function Review({ e }: { e: EpisodeDetail }) {
             onChange={setTab}
             options={[
               { value: 'notes', label: `Catatan · ${notes.data?.filter((n) => !n.resolved).length ?? 0}` },
-              { value: 'reports', label: 'Laporan Codex' },
+              { value: 'reports', label: 'Laporan' },
               { value: 'files', label: 'File' },
             ]}
           />
@@ -187,7 +190,7 @@ function Review({ e }: { e: EpisodeDetail }) {
               <>
                 <NoteList e={e} notes={notes.data ?? []} onSeek={seek} />
                 {rev && <NoteComposer e={e} rev={rev} t={t} inputRef={noteInput} />}
-                <PromptPanel e={e} rev={rev} />
+                <PromptPanel e={e} rev={rev} agent={agent} />
               </>
             )}
             {tab === 'reports' && <Reports e={e} paths={media?.reports ?? []} />}
@@ -399,8 +402,8 @@ function NoteComposer({ e, rev, t, inputRef }: { e: EpisodeDetail; rev: string; 
   )
 }
 
-/** ChatGPT's (or the owner's) revision prompt, ready to run in Codex. */
-function PromptPanel({ e, rev }: { e: EpisodeDetail; rev: string }) {
+/** ChatGPT's (or the owner's) revision prompt, ready to run with the picked agent. */
+function PromptPanel({ e, rev, agent }: { e: EpisodeDetail; rev: string; agent: Agent }) {
   const draft = e.prompts?.find((p) => p.status === 'draft')
   const [editing, setEditing] = useState(false)
   const [writing, setWriting] = useState(false)
@@ -408,7 +411,7 @@ function PromptPanel({ e, rev }: { e: EpisodeDetail; rev: string }) {
   const navigate = useNavigate()
   const brief = useQuery({ queryKey: ['brief', e.id, rev], queryFn: () => api.reviewBrief(e.id, rev), enabled: !!rev })
   const run = useMutation({
-    mutationFn: (p: Prompt) => api.startJob(e.id, 'revise', p.id),
+    mutationFn: (p: Prompt) => api.startJob(e.id, 'revise', agent, p.id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['episode', e.id] })
       navigate(episodePath(e))
@@ -437,7 +440,7 @@ function PromptPanel({ e, rev }: { e: EpisodeDetail; rev: string }) {
                 onClick={() => run.mutate(draft)}
                 className="h-[38px] flex-1 rounded-[10px] bg-chatgpt text-sm font-semibold text-[#14102a] disabled:opacity-50"
               >
-                Jalankan di Codex
+                Jalankan di {agentLabel[agent]}
               </button>
               <Button variant="secondary" className="h-[38px]" onClick={() => setEditing(true)}>
                 Edit
@@ -504,7 +507,7 @@ function PromptEditor({ e, prompt, open, onClose }: { e: EpisodeDetail; prompt?:
 
 function Reports({ e, paths }: { e: EpisodeDetail; paths: string[] }) {
   const [open, setOpen] = useState<string | null>(null)
-  if (!paths.length) return <p className="text-sm text-subtle">Codex tidak menyertakan laporan .md di revisi ini.</p>
+  if (!paths.length) return <p className="text-sm text-subtle">Tidak ada laporan .md di revisi ini.</p>
   return (
     <div className="flex flex-col gap-2">
       {paths.map((p) => (

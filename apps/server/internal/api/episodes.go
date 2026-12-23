@@ -366,6 +366,7 @@ func (s *Server) startJob(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		Kind     string `json:"kind"`
+		Agent    string `json:"agent"`
 		PromptID *int64 `json:"prompt_id"`
 	}
 	if err := decode(r, &in); err != nil {
@@ -373,10 +374,10 @@ func (s *Server) startJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e.Legacy {
-		writeErr(w, http.StatusConflict, "episode lama (legacy) hanya bisa dilihat; jalankan Codex manual untuk episode ini")
+		writeErr(w, http.StatusConflict, "episode lama (legacy) hanya bisa dilihat; jalankan produksi manual untuk episode ini")
 		return
 	}
-	j, err := s.Jobs.Enqueue(r.Context(), e, in.Kind, in.PromptID, actor(r))
+	j, err := s.Jobs.Enqueue(r.Context(), e, in.Kind, in.Agent, in.PromptID, actor(r))
 	if err != nil {
 		fail(w, err)
 		return
@@ -442,7 +443,7 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	j, err := s.Jobs.Retry(r.Context(), id, actor(r))
+	j, err := s.Jobs.Retry(r.Context(), id, r.URL.Query().Get("agent"), actor(r))
 	if err != nil {
 		fail(w, err)
 		return
@@ -710,6 +711,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		"mcp_url_hint":     s.Cfg.PublicURL + "/mcp/<token>",
 		"worker_enabled":   s.Cfg.WorkerToken != "",
 		"worker_last_seen": s.workerSeen(),
+		"worker_agents":    s.workerCan(),
 		"version":          s.Version,
 	})
 }

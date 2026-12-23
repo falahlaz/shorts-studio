@@ -1,4 +1,4 @@
-// Package jobs queues Codex runs and tracks them while the host worker
+// Package jobs queues agent runs (Codex or Claude) and tracks them while the host worker
 // executes them. One job runs at a time across the whole studio.
 package jobs
 
@@ -29,6 +29,7 @@ type Job struct {
 	Code            string `json:"code"`
 	Title           string `json:"title"`
 	Kind            string `json:"kind"`
+	Agent           string `json:"agent"` // codex or claude
 	PromptID        *int64 `json:"prompt_id,omitempty"`
 	Status          string `json:"status"`
 	AttentionReason string `json:"attention_reason,omitempty"`
@@ -68,9 +69,18 @@ var (
 	ErrBadStage = errors.New("tahap episode tidak cocok untuk aksi ini")
 )
 
+// Agents that can run a job. DefaultAgent is used when the caller names none.
+const (
+	AgentCodex   = "codex"
+	AgentClaude  = "claude"
+	DefaultAgent = AgentCodex
+)
+
+var agentNames = map[string]string{AgentCodex: "Codex", AgentClaude: "Claude"}
+
 func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
 
-const jobCols = `j.id, j.episode_id, e.code, e.title, j.kind, j.prompt_id, j.status, COALESCE(j.attention_reason,''),
+const jobCols = `j.id, j.episode_id, e.code, e.title, j.kind, j.agent, j.prompt_id, j.status, COALESCE(j.attention_reason,''),
 	COALESCE(j.revision_label,''), j.cancel_requested, j.created_at, COALESCE(j.started_at,''), COALESCE(j.finished_at,''),
 	COALESCE(j.heartbeat_at,''), j.exit_code, COALESCE(j.summary,''), COALESCE(j.requested_by,''),
 	COALESCE((SELECT payload FROM job_events WHERE job_id = j.id AND type IN ('log','progress') ORDER BY seq DESC LIMIT 1), '')`
@@ -78,7 +88,7 @@ const jobCols = `j.id, j.episode_id, e.code, e.title, j.kind, j.prompt_id, j.sta
 func scanJob(sc interface{ Scan(...any) error }) (Job, error) {
 	var j Job
 	var last string
-	err := sc.Scan(&j.ID, &j.EpisodeID, &j.Code, &j.Title, &j.Kind, &j.PromptID, &j.Status, &j.AttentionReason, &j.Revision,
+	err := sc.Scan(&j.ID, &j.EpisodeID, &j.Code, &j.Title, &j.Kind, &j.Agent, &j.PromptID, &j.Status, &j.AttentionReason, &j.Revision,
 		&j.CancelRequested, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.HeartbeatAt, &j.ExitCode, &j.Summary, &j.RequestedBy, &last)
 	j.LastLine = lineText(last)
 	return j, err
@@ -149,8 +159,15 @@ func (s *Service) EventsAfter(ctx context.Context, id, afterSeq int64, limit int
 	return out, nil
 }
 
-// Enqueue starts produce, revise or final for an episode after checking its stage.
-func (s *Service) Enqueue(ctx context.Context, e episode.Episode, kind string, promptID *int64, actor string) (Job, error) {
+// Enqueue starts produce, revise or final for an episode after checking its
+// stage. agent is codex or claude; empty means DefaultAgent.
+func (s *Service) Enqueue(ctx context.Context, e episode.Episode, kind, agent string, promptID *int64, actor string) (Job, error) {
+	if agent == "" {
+		agent = DefaultAgent
+	}
+	if agentNames[agent] == "" {
+		return Job{}, fmt.Errorf("agent %q tidak dikenal", agent)
+	}
 	var active int
 	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE episode_id = ? AND status IN ('queued','running')`, e.ID).Scan(&active)
 	if active > 0 {
@@ -201,8 +218,8 @@ func (s *Service) Enqueue(ctx context.Context, e episode.Episode, kind string, p
 		return Job{}, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `INSERT INTO jobs (episode_id, kind, prompt_id, revision_label, requested_by) VALUES (?, ?, ?, ?, ?)`,
-		e.ID, kind, promptID, next, actor)
+	res, err := tx.ExecContext(ctx, `INSERT INTO jobs (episode_id, kind, agent, prompt_id, revision_label, requested_by) VALUES (?, ?, ?, ?, ?, ?)`,
+		e.ID, kind, agent, promptID, next, actor)
 	if err != nil {
 		return Job{}, err
 	}
@@ -219,7 +236,7 @@ func (s *Service) Enqueue(ctx context.Context, e episode.Episode, kind string, p
 	if err := tx.Commit(); err != nil {
 		return Job{}, err
 	}
-	s.Episodes.Log(ctx, &e.ID, actor, "job.queued", map[string]any{"job_id": id, "kind": kind, "revision": next})
+	s.Episodes.Log(ctx, &e.ID, actor, "job.queued", map[string]any{"job_id": id, "kind": kind, "agent": agent, "revision": next})
 	j, err := s.Get(ctx, id)
 	s.Events.Publish("job.updated", j)
 	return j, err
@@ -239,8 +256,13 @@ func nextReview(revs []episode.Revision) string {
 	return fmt.Sprintf("r%04d", n+1)
 }
 
-// Next claims the oldest queued job when nothing else is running.
-func (s *Service) Next(ctx context.Context, workerID string) (*Claim, error) {
+// Next claims the oldest queued job the worker can run when nothing else is
+// running. A worker that names no agents predates Claude and only runs Codex.
+func (s *Service) Next(ctx context.Context, workerID string, agents []string) (*Claim, error) {
+	if len(agents) == 0 {
+		agents = []string{AgentCodex}
+	}
+	can, _ := json.Marshal(agents)
 	var running int
 	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'running'`).Scan(&running)
 	if running > 0 {
@@ -248,8 +270,9 @@ func (s *Service) Next(ctx context.Context, workerID string) (*Claim, error) {
 	}
 	var id int64
 	err := s.DB.QueryRowContext(ctx, `UPDATE jobs SET status = 'running', worker_id = ?, started_at = ?, heartbeat_at = ?
-		WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1) AND status = 'queued' RETURNING id`,
-		workerID, now(), now()).Scan(&id)
+		WHERE id = (SELECT id FROM jobs WHERE status = 'queued'
+			AND agent IN (SELECT value FROM json_each(?)) ORDER BY id LIMIT 1) AND status = 'queued' RETURNING id`,
+		workerID, now(), now(), string(can)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -266,7 +289,7 @@ func (s *Service) Next(ctx context.Context, workerID string) (*Claim, error) {
 		return nil, err
 	}
 	s.Events.Publish("job.updated", j)
-	s.Episodes.Log(ctx, &j.EpisodeID, "codex", "job.started", map[string]any{"job_id": id, "kind": j.Kind})
+	s.Episodes.Log(ctx, &j.EpisodeID, j.Agent, "job.started", map[string]any{"job_id": id, "kind": j.Kind})
 	return c, nil
 }
 
@@ -284,7 +307,7 @@ func (s *Service) buildClaim(ctx context.Context, j Job) (*Claim, error) {
 	if workdir.Valid && workdir.String != "" {
 		wd = workdir.String
 	}
-	// Relative to Codex's working directory, so it is the same path on the
+	// Relative to the agent's working directory, so it is the same path on the
 	// host (~/Contents) and in the container (/content).
 	relToWork, err := filepath.Rel(filepath.FromSlash(wd), filepath.FromSlash(e.Dir))
 	if err != nil {
@@ -292,7 +315,7 @@ func (s *Service) buildClaim(ctx context.Context, j Job) (*Claim, error) {
 	}
 	relToWork = filepath.ToSlash(relToWork)
 	c := &Claim{Job: j, EpisodeDir: e.Dir, Workdir: wd, OutputSchema: OutputSchema, TimeoutMinutes: 90}
-	var body string
+	var body, handover string
 	var contOf sql.NullInt64
 	var answer string
 	s.DB.QueryRowContext(ctx, `SELECT continue_of, COALESCE(answer,'') FROM jobs WHERE id = ?`, j.ID).Scan(&contOf, &answer)
@@ -323,18 +346,35 @@ func (s *Service) buildClaim(ctx context.Context, j Job) (*Claim, error) {
 		if err := s.DB.QueryRowContext(ctx, `SELECT body FROM revision_prompts WHERE id = ?`, *j.PromptID).Scan(&body); err != nil {
 			return nil, err
 		}
-		s.DB.QueryRowContext(ctx, `SELECT COALESCE(codex_session,'') FROM jobs WHERE episode_id = ? AND kind IN ('produce','revise')
-			AND status = 'succeeded' AND codex_session IS NOT NULL ORDER BY id DESC LIMIT 1`, e.ID).Scan(&c.ResumeSession)
+		handover = s.resumeOrHandover(ctx, c, `AND kind IN ('produce','revise')`)
 		os.MkdirAll(filepath.Join(s.Episodes.Abs(e), "revisions"), 0o755)
 		os.WriteFile(filepath.Join(s.Episodes.Abs(e), "revisions", j.Revision+".prompt.md"), []byte(body), 0o644)
 	case "final":
 		body = fmt.Sprintf("Render the final master for %s from the approved preview %s at full quality (1080x1920). "+
 			"Keep the edit, narration, captions and timing exactly as approved; only raise the export quality.", e.Code, s.latestReview(ctx, e.ID))
-		s.DB.QueryRowContext(ctx, `SELECT COALESCE(codex_session,'') FROM jobs WHERE episode_id = ? AND status = 'succeeded'
-			AND codex_session IS NOT NULL ORDER BY id DESC LIMIT 1`, e.ID).Scan(&c.ResumeSession)
+		handover = s.resumeOrHandover(ctx, c, "")
 	}
-	c.Prompt = strings.TrimSpace(body) + "\n\n" + contractFooter(e, relToWork, j)
+	c.Prompt = strings.TrimSpace(body) + "\n\n" + handover + contractFooter(e, relToWork, j)
 	return c, nil
+}
+
+// resumeOrHandover resumes the session of the episode's last successful run
+// when the same agent made it. Otherwise the run starts a new session, and the
+// returned note tells the agent to pick the work up from the files. filter
+// narrows which jobs count.
+func (s *Service) resumeOrHandover(ctx context.Context, c *Claim, filter string) string {
+	var agent, session, revision string
+	s.DB.QueryRowContext(ctx, `SELECT agent, codex_session, COALESCE(revision_label,'') FROM jobs WHERE episode_id = ? AND status = 'succeeded'
+		AND codex_session IS NOT NULL `+filter+` ORDER BY id DESC LIMIT 1`, c.EpisodeID).Scan(&agent, &session, &revision)
+	if agent == c.Agent {
+		c.ResumeSession = session
+	}
+	if agent == "" || agent == c.Agent {
+		return ""
+	}
+	return fmt.Sprintf("Handover: the last run (%s) was made by another agent, %s, and you do not have its session. "+
+		"Before changing anything, read the handoff files, the reports of the latest preview, and the project source it was rendered from, "+
+		"then build on that source instead of starting over.\n\n", revision, agentNames[agent])
 }
 
 func (s *Service) latestReview(ctx context.Context, episodeID int64) string {
@@ -391,7 +431,7 @@ type FinishInput struct {
 	Reason       string `json:"reason"`
 	Summary      string `json:"summary"` // raw final message (JSON per OutputSchema)
 	ExitCode     *int   `json:"exit_code"`
-	CodexSession string `json:"codex_session"`
+	CodexSession string `json:"codex_session"` // session of the agent that ran, Codex or Claude
 }
 
 // Finish records the outcome, re-indexes the episode and sets what the owner
@@ -420,6 +460,7 @@ func (s *Service) Finish(ctx context.Context, id int64, in FinishInput) error {
 	if err != nil {
 		return err
 	}
+	name := agentNames[j.Agent]
 	revert := map[string]string{"produce": "handoff", "revise": "review", "final": "review"}[j.Kind]
 	switch status {
 	case "succeeded":
@@ -429,14 +470,14 @@ func (s *Service) Finish(ctx context.Context, id int64, in FinishInput) error {
 		s.applyChecks(ctx, e.ID, j.Revision, in.Summary)
 		if j.Kind == "final" {
 			if e.Stage != "final" && e.Stage != "distribution" && e.Stage != "published" {
-				s.Episodes.SetAttention(ctx, e.ID, true, "Codex selesai tapi video final tidak ditemukan di final/")
+				s.Episodes.SetAttention(ctx, e.ID, true, name+" selesai tapi video final tidak ditemukan di final/")
 			} else {
 				s.Episodes.SetAttention(ctx, e.ID, false, "")
 			}
 		} else if e.Stage == "review" && s.latestReview(ctx, e.ID) == j.Revision {
 			s.Episodes.SetAttention(ctx, e.ID, true, "Preview "+j.Revision+" siap di-review")
 		} else {
-			s.Episodes.SetAttention(ctx, e.ID, true, "Codex selesai tapi video preview tidak ditemukan di review/"+j.Revision+"/")
+			s.Episodes.SetAttention(ctx, e.ID, true, name+" selesai tapi video preview tidak ditemukan di review/"+j.Revision+"/")
 		}
 	case "cancelled":
 		if revert == "review" && s.latestReview(ctx, e.ID) == "" {
@@ -449,12 +490,12 @@ func (s *Service) Finish(ctx context.Context, id int64, in FinishInput) error {
 		s.Episodes.SetAttention(ctx, e.ID, false, "")
 	default:
 		if reason == "" {
-			reason = "Codex berhenti tanpa alasan (exit " + exitStr(in.ExitCode) + ")"
+			reason = name + " berhenti tanpa alasan (exit " + exitStr(in.ExitCode) + ")"
 		}
-		label := map[string]string{"needs_attention": "Codex butuh lo: ", "failed": "Job gagal: "}[status]
+		label := map[string]string{"needs_attention": name + " butuh lo: ", "failed": "Job gagal: "}[status]
 		s.Episodes.SetAttention(ctx, e.ID, true, label+reason)
 	}
-	s.Episodes.Log(ctx, &e.ID, "codex", "job."+status, map[string]any{"job_id": id, "kind": j.Kind, "reason": reason})
+	s.Episodes.Log(ctx, &e.ID, j.Agent, "job."+status, map[string]any{"job_id": id, "kind": j.Kind, "reason": reason})
 	j, _ = s.Get(ctx, id)
 	s.Events.Publish("job.updated", j)
 	return nil
@@ -467,7 +508,7 @@ func exitStr(c *int) string {
 	return fmt.Sprint(*c)
 }
 
-// applyChecks copies fact_check/technical/licensing from Codex's final message.
+// applyChecks copies fact_check/technical/licensing from the agent's final message.
 func (s *Service) applyChecks(ctx context.Context, episodeID int64, label, summary string) {
 	var st Status
 	if json.Unmarshal([]byte(summary), &st) != nil {
@@ -502,8 +543,9 @@ func (s *Service) Cancel(ctx context.Context, id int64, actor string) error {
 	return errors.New("job sudah selesai")
 }
 
-// Retry queues the same kind of work again after a failure.
-func (s *Service) Retry(ctx context.Context, id int64, actor string) (Job, error) {
+// Retry queues the same kind of work again after a failure, with another agent
+// if one is named (e.g. when the first ran out of quota).
+func (s *Service) Retry(ctx context.Context, id int64, agent, actor string) (Job, error) {
 	j, err := s.Get(ctx, id)
 	if err != nil {
 		return Job{}, err
@@ -515,14 +557,17 @@ func (s *Service) Retry(ctx context.Context, id int64, actor string) (Job, error
 	if err != nil {
 		return Job{}, err
 	}
+	if agent == "" {
+		agent = j.Agent
+	}
 	if j.PromptID != nil {
 		s.DB.ExecContext(ctx, `UPDATE revision_prompts SET status = 'draft' WHERE id = ?`, *j.PromptID)
 	}
-	return s.Enqueue(ctx, e, j.Kind, j.PromptID, actor)
+	return s.Enqueue(ctx, e, j.Kind, agent, j.PromptID, actor)
 }
 
 // Continue answers a run that stopped with needs_approval: the answer is
-// recorded in handoff/APPROVALS.md and the same Codex session resumes with
+// recorded in handoff/APPROVALS.md and the same agent session resumes with
 // it, writing into the same revision.
 func (s *Service) Continue(ctx context.Context, id int64, answer, actor string) (Job, error) {
 	answer = strings.TrimSpace(answer)
@@ -542,7 +587,7 @@ func (s *Service) Continue(ctx context.Context, id int64, answer, actor string) 
 	var session string
 	s.DB.QueryRowContext(ctx, `SELECT COALESCE(codex_session,'') FROM jobs WHERE id = ?`, id).Scan(&session)
 	if session == "" {
-		return Job{}, errors.New("sesi Codex job ini tidak tersimpan; pakai Ulangi")
+		return Job{}, fmt.Errorf("sesi %s job ini tidak tersimpan; pakai Ulangi", agentNames[j.Agent])
 	}
 	var newer int
 	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE episode_id = ? AND id > ?`, j.EpisodeID, id).Scan(&newer)
@@ -561,8 +606,8 @@ func (s *Service) Continue(ctx context.Context, id int64, answer, actor string) 
 		return Job{}, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `INSERT INTO jobs (episode_id, kind, prompt_id, revision_label, requested_by, continue_of, answer) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		e.ID, j.Kind, j.PromptID, j.Revision, actor, id, answer)
+	res, err := tx.ExecContext(ctx, `INSERT INTO jobs (episode_id, kind, agent, prompt_id, revision_label, requested_by, continue_of, answer) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ID, j.Kind, j.Agent, j.PromptID, j.Revision, actor, id, answer)
 	if err != nil {
 		return Job{}, err
 	}
@@ -577,7 +622,7 @@ func (s *Service) Continue(ctx context.Context, id int64, answer, actor string) 
 	if err := tx.Commit(); err != nil {
 		return Job{}, err
 	}
-	s.Episodes.Log(ctx, &e.ID, actor, "job.queued", map[string]any{"job_id": nid, "kind": j.Kind, "revision": j.Revision, "continue_of": id})
+	s.Episodes.Log(ctx, &e.ID, actor, "job.queued", map[string]any{"job_id": nid, "kind": j.Kind, "agent": j.Agent, "revision": j.Revision, "continue_of": id})
 	nj, err := s.Get(ctx, nid)
 	if err == nil {
 		s.Events.Publish("job.updated", nj)
@@ -589,14 +634,14 @@ func (s *Service) recordApproval(ctx context.Context, e episode.Episode, j Job, 
 	p := filepath.Join(s.Episodes.Abs(e), "handoff", "APPROVALS.md")
 	old, _ := os.ReadFile(p)
 	if len(old) == 0 {
-		old = []byte("# Approvals\n\nOwner answers to Codex requests. Each entry is written authorization for what it approves.\n")
+		old = []byte("# Approvals\n\nOwner answers to agent requests. Each entry is written authorization for what it approves.\n")
 	}
 	who := actor
 	if who == "" {
 		who = "owner"
 	}
-	entry := fmt.Sprintf("\n## %s · job #%d (%s %s) · %s\n\n**Codex asked:** %s\n\n**Answer:**\n\n%s\n",
-		time.Now().Format("2006-01-02 15:04 MST"), j.ID, j.Kind, j.Revision, who, strings.TrimSpace(j.AttentionReason), answer)
+	entry := fmt.Sprintf("\n## %s · job #%d (%s %s) · %s\n\n**%s asked:** %s\n\n**Answer:**\n\n%s\n",
+		time.Now().Format("2006-01-02 15:04 MST"), j.ID, j.Kind, j.Revision, who, agentNames[j.Agent], strings.TrimSpace(j.AttentionReason), answer)
 	_, err := s.Episodes.WriteFile(ctx, e, "handoff", "APPROVALS.md", append(old, entry...), episode.TextExts, actor)
 	return err
 }

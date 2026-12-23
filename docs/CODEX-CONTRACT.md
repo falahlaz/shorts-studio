@@ -1,8 +1,16 @@
-# Kontrak Codex (worker)
+# Kontrak agent produksi (worker)
 
-Worker (`apps/server/cmd/worker`) jalan di host sebagai unit systemd `--user`, bukan di container, karena Codex CLI dan login-nya ada di host. Dia polling `POST /internal/worker/next` (loopback, `Authorization: Bearer $STUDIO_WORKER_TOKEN`; request yang lewat tunnel ditolak), menjalankan satu job pada satu waktu, mengirim event tiap 2 detik ke `/internal/jobs/{id}/events` (balasan berisi `cancel`), lalu lapor hasil ke `/internal/jobs/{id}/finish`.
+Worker (`apps/server/cmd/worker`) jalan di host sebagai unit systemd `--user`, bukan di container, karena CLI Codex dan Claude beserta login-nya ada di host. Dia polling `POST /internal/worker/next` (loopback, `Authorization: Bearer $STUDIO_WORKER_TOKEN`; request yang lewat tunnel ditolak), menjalankan satu job pada satu waktu, mengirim event tiap 2 detik ke `/internal/jobs/{id}/events` (balasan berisi `cancel`), lalu lapor hasil ke `/internal/jobs/{id}/finish`.
 
-## Perintah
+## Pilih agent
+
+Owner memilih Codex atau Claude per job (produksi, revisi, final, dan saat mengulang job gagal). Pilihannya disimpan di `jobs.agent`; `jobs.codex_session` berisi ID sesi agent yang menjalankan job itu, apa pun agent-nya.
+
+- Tiap polling, worker mengirim daftar CLI yang terpasang (`agents`). Server hanya memberi job yang bisa dijalankan worker itu; worker lama tanpa `agents` dianggap hanya bisa Codex.
+- Sesi dilanjutkan hanya kalau job sukses terakhir dibuat agent yang sama. Kalau ganti agent, sesi baru dibuka dan prompt diberi catatan handover supaya dia baca handoff, laporan, dan source terakhir dulu.
+- **Setujui & lanjutkan** selalu memakai agent yang bertanya.
+
+## Perintah Codex
 
 Job baru (`produce`):
 
@@ -22,10 +30,24 @@ codex exec resume --json --skip-git-repo-check -o <last.json> --output-schema <s
   -c sandbox_workspace_write.network_access=true -c 'approval_policy="never"' <session> -
 ```
 
-Prompt dikirim lewat stdin. Env worker `CODEX_EXTRA_ARGS` dan `CODEX_RESUME_ARGS` mengganti flag tambahan masing-masing.
+## Perintah Claude
+
+```
+claude -p --output-format stream-json --verbose --setting-sources project,local --settings <settings.json> \
+  --permission-mode acceptEdits --permission-prompts none --add-dir <folder episode> --json-schema <skema> \
+  [--resume <session>] --strict-mcp-config --allowedTools Bash,WebSearch,WebFetch
+```
+
+- Sandbox (`claudeSettings` di `cmd/worker/claude.go`): Bash cuma bisa menulis ke workdir, folder episode, dan `/tmp`; jaringan terbuka; tidak bisa dimatikan dari dalam. Unix socket dibuka karena Chrome butuh untuk render, tapi socket Docker dan `/run/user` disembunyikan. Butuh `bubblewrap` dan `socat` di host.
+- Setting user (`~/.claude`: hook, token, CLAUDE.md) dan konektor claude.ai tidak ikut dimuat. Akibatnya **Claude belum punya ElevenLabs**: Codex memakainya lewat konektor ChatGPT. Episode yang butuh narasi baru sebaiknya pakai Codex.
+- Env worker `CLAUDE_EXTRA_ARGS` mengganti flag di baris terakhir, misalnya untuk menambah `--model` atau `--mcp-config`.
+
+## Umum
+
+Env `STUDIO_*` tidak diteruskan ke agent. Prompt dikirim lewat stdin. Env worker `CODEX_EXTRA_ARGS` dan `CODEX_RESUME_ARGS` mengganti flag tambahan masing-masing.
 
 - `workdir` per channel: kolom `channels.workdir`, default root channel. Randomly Logical = `Randomly Logical/shorts-studio` (repo dengan AGENTS.md).
-- Timeout 90 menit; dibatalkan dari web → SIGTERM ke process group Codex.
+- Timeout 90 menit; dibatalkan dari web → SIGTERM ke process group agent.
 - Worker diam > 10 menit saat job jalan → job ditandai gagal oleh server.
 
 ## Prompt
