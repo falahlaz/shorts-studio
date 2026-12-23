@@ -57,7 +57,7 @@ Env `STUDIO_*` tidak diteruskan ke agent. Prompt dikirim lewat stdin. Env worker
 - `revise`: prompt revisi (dari ChatGPT via `submit_revision_prompt` atau ditulis manual), juga disalin ke `revisions/rNNNN.prompt.md`.
 - `final`: instruksi render master dari preview terakhir yang disetujui.
 
-Server menambahkan footer kontrak: folder episode (path relatif dari workdir), folder output (`review/rNNNN/` atau `final/`), larangan memakai kredit berbayar di luar yang diizinkan handoff (berhenti dengan `needs_approval`), larangan publish/upload, dan kewajiban mengakhiri dengan JSON sesuai skema.
+Server menambahkan footer kontrak: folder episode (path relatif dari workdir), folder output (`review/rNNNN/` atau `final/`), izin tetap untuk narasi ElevenLabs di `produce` dan `revise` (satu take, tanpa bertanya lagi), larangan memakai kredit berbayar untuk hal lain di luar yang diizinkan handoff (berhenti dengan `needs_approval`), larangan publish/upload, dan kewajiban mengakhiri dengan JSON sesuai skema.
 
 ## Pesan akhir (skema)
 
