@@ -61,6 +61,8 @@ func (s *Server) episodeRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/activity", owner(s.activity))
 	mux.Handle("GET /api/events", anyone(s.sse))
 	mux.Handle("POST /api/import-legacy", owner(s.importLegacy))
+	mux.Handle("GET /api/cleanup", owner(s.cleanup))
+	mux.Handle("POST /api/cleanup", owner(s.cleanup))
 	mux.Handle("GET /api/settings", owner(s.settings))
 
 	mux.HandleFunc("GET /upload/{token}", s.uploadPage)
@@ -693,6 +695,16 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, a)
+}
+
+// cleanup measures leftovers on GET and deletes them on POST.
+func (s *Server) cleanup(w http.ResponseWriter, r *http.Request) {
+	rep, err := s.Jobs.CleanupAll(r.Context(), r.Method == http.MethodGet, actor(r))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) importLegacy(w http.ResponseWriter, r *http.Request) {

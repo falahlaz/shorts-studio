@@ -75,3 +75,12 @@ Scanner (tiap 2 menit, setelah tiap job, dan tombol pindai ulang): video terbesa
 ## Persetujuan (needs_approval)
 
 Kalau Codex selesai dengan `needs_approval`, owner menjawab di kartu job (**Setujui & lanjutkan**). Jawabannya ditambahkan ke `handoff/APPROVALS.md` dan dihitung sebagai otorisasi tertulis. Lalu job baru (`continue_of`) melanjutkan sesi Codex yang sama dengan pertanyaan dan jawaban itu, menulis ke revisi yang sama. **Ulangi dari awal** tetap tersedia kalau mau mulai dari nol.
+
+## Pembersihan setelah final
+
+Setelah job `final` sukses dan video ada di `final/`, server menghapus file sisa episode itu (`internal/episode/cleanup.go`) dan mencatatnya di Aktivitas. Selama pembersihan, job baru tidak dimulai.
+
+- **Dihapus:** `.cache/webpack`, bundle Remotion, `svg-frames`/`native-frames`, profil browser, `__pycache__`, audio antara (`foley`, `natural-mix`, `mix-premaster`, `voice-delivery`) kalau file narasi ada di folder yang sama, dan file ≥ 1 MB yang isinya sama persis dengan file di folder hasil.
+- **Tidak disentuh:** `handoff/`, `review/`, `final/`, `publish/`, `revisions/`, source, narasi, `master.wav`, `node_modules`, dan semua yang tidak ada di daftar.
+- **Cache bersama:** build di `<workdir>/experiments/*/{.cache,node_modules/.cache}/webpack` dihapus kalau umurnya lebih dari 48 jam.
+- **Manual:** Pengaturan → File sisa render (`GET /api/cleanup` menghitung, `POST` menghapus). Untuk episode lama yang sudah tayang, hanya cache webpack yang dihapus.
