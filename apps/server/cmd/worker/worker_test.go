@@ -111,3 +111,27 @@ func TestAgentsInstalled(t *testing.T) {
 		t.Fatalf("agents = %v", got)
 	}
 }
+
+func TestClaudeSettings(t *testing.T) {
+	var v struct {
+		Allowed []struct {
+			URL string `json:"serverUrl"`
+		} `json:"allowedMcpServers"`
+		Sandbox struct {
+			Enabled     bool  `json:"enabled"`
+			Unsandboxed *bool `json:"allowUnsandboxedCommands"`
+		} `json:"sandbox"`
+	}
+	if err := json.Unmarshal([]byte(claudeSettings), &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Allowed) != 1 || !strings.Contains(v.Allowed[0].URL, "elevenlabs") {
+		t.Fatalf("connectors = %+v", v.Allowed)
+	}
+	if !v.Sandbox.Enabled || v.Sandbox.Unsandboxed == nil || *v.Sandbox.Unsandboxed {
+		t.Fatal("Bash is allowed outright, so the sandbox must be on and mandatory")
+	}
+	if strings.Contains(claudeTools, " ") || !strings.Contains(claudeTools, ",mcp__claude_ai_Elevenlabs_MCP__creative_generate_speech,") {
+		t.Fatalf("tools = %s", claudeTools)
+	}
+}

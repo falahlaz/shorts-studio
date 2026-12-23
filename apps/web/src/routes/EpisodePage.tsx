@@ -228,9 +228,6 @@ function NextAction({ e }: { e: EpisodeDetail }) {
                 ? `ChatGPT belum menyimpan: ${missing.join(', ')}.`
                 : `${agentLabel[agent]} akan membuat preview pertama (r0001) dari CODEX_PROMPT.md.`}
             </p>
-            {agent === 'claude' && (
-              <p className="mt-1 text-sm text-attention">Claude belum tersambung ke ElevenLabs. Pilih ini kalau file narasinya sudah ada.</p>
-            )}
             <ErrorText error={produce.error} />
           </div>
           <AgentPicker value={agent} onChange={setAgent} className="self-start md:self-auto" />

@@ -101,8 +101,8 @@ func main() {
 	w.extra = strings.Fields(env("CODEX_EXTRA_ARGS", `--approve-for-me -c sandbox_workspace_write.network_access=true`))
 	w.resumeExtra = strings.Fields(env("CODEX_RESUME_ARGS", `-c sandbox_mode="workspace-write" -c sandbox_workspace_write.network_access=true -c approval_policy="never"`))
 	// Bash is allowed outright because the sandbox cannot be switched off (see
-	// claudeSettings). No personal connectors (Gmail, Jira, ...) in production.
-	w.claudeExtra = strings.Fields(env("CLAUDE_EXTRA_ARGS", `--strict-mcp-config --allowedTools Bash,WebSearch,WebFetch`))
+	// claudeSettings).
+	w.claudeExtra = strings.Fields(env("CLAUDE_EXTRA_ARGS", "--allowedTools "+claudeTools))
 	if w.token == "" {
 		fmt.Fprintln(os.Stderr, "STUDIO_WORKER_TOKEN is required")
 		os.Exit(2)

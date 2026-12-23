@@ -54,6 +54,7 @@ func contractFooter(e episode.Episode, epDir string, j Job) string {
 	if j.Agent == AgentClaude {
 		extra = `
 - The handoff and the project docs may address "Codex": in this run that is you. Follow AGENTS.md, and open the project skills it points to (.agents/skills/*/SKILL.md) yourself; they are not preloaded.
+- ElevenLabs is available as mcp__claude_ai_Elevenlabs_MCP__creative_* tools (load them with ToolSearch). creative_generate_speech spends credits and only starts the run: poll creative_get_flow_run_status, then download full_res_url from creative_get_generations with curl. If the connector is missing, finish with status "blocked".
 - Never ask for interactive approval, and do not leave work running in the background when you finish.`
 	}
 	return fmt.Sprintf(`---

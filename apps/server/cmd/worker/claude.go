@@ -12,10 +12,27 @@ import (
 // refuses to start if the sandbox is unavailable instead of going without it.
 // Chrome needs Unix sockets to render, so those are open, and the sockets that
 // would let a command act outside the sandbox (Docker, the user's systemd and
-// D-Bus) are hidden.
-const claudeSettings = `{"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,` +
+// D-Bus) are hidden. Of the claude.ai connectors only ElevenLabs loads; matching
+// by URL is what works for them, a serverName entry blocks them all.
+const claudeSettings = `{"allowedMcpServers":[{"serverUrl":"https://api.elevenlabs.io/v1/mcp"}],"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,` +
 	`"allowUnsandboxedCommands":false,"filesystem":{"allowWrite":["/tmp"],"denyRead":["/run/docker.sock","/run/user"]},` +
 	`"network":{"allowedDomains":["*"],"allowAllUnixSockets":true}}}`
+
+// claudeTools is what runs without asking; every other tool that needs approval
+// is denied. The ElevenLabs connector has some 200 tools (phone agents, voice
+// cloning, billing), so only the ones narration needs are listed.
+var claudeTools = strings.Join(append([]string{"Bash", "WebSearch", "WebFetch"}, elevenLabsTools(
+	"account_get_usage", "creative_list_voices", "creative_get_model_guide", "creative_get_model_schema",
+	"creative_generate_speech", "creative_get_generations", "creative_list_flows", "creative_get_flow",
+	"creative_get_flow_node", "creative_run_flow_nodes", "creative_get_flow_run_status", "creative_show_flow_results",
+)...), ",")
+
+func elevenLabsTools(names ...string) []string {
+	for i, n := range names {
+		names[i] = "mcp__claude_ai_Elevenlabs_MCP__" + n
+	}
+	return names
+}
 
 // claudeArgs builds the command line; the prompt comes from stdin. User
 // settings are left out so personal hooks, tokens and CLAUDE.md do not reach

@@ -35,11 +35,12 @@ codex exec resume --json --skip-git-repo-check -o <last.json> --output-schema <s
 ```
 claude -p --output-format stream-json --verbose --setting-sources project,local --settings <settings.json> \
   --permission-mode acceptEdits --permission-prompts none --add-dir <folder episode> --json-schema <skema> \
-  [--resume <session>] --strict-mcp-config --allowedTools Bash,WebSearch,WebFetch
+  [--resume <session>] --allowedTools Bash,WebSearch,WebFetch,<tool ElevenLabs>
 ```
 
 - Sandbox (`claudeSettings` di `cmd/worker/claude.go`): Bash cuma bisa menulis ke workdir, folder episode, dan `/tmp`; jaringan terbuka; tidak bisa dimatikan dari dalam. Unix socket dibuka karena Chrome butuh untuk render, tapi socket Docker dan `/run/user` disembunyikan. Butuh `bubblewrap` dan `socat` di host.
-- Setting user (`~/.claude`: hook, token, CLAUDE.md) dan konektor claude.ai tidak ikut dimuat. Akibatnya **Claude belum punya ElevenLabs**: Codex memakainya lewat konektor ChatGPT. Episode yang butuh narasi baru sebaiknya pakai Codex.
+- Setting user (`~/.claude`: hook, token, CLAUDE.md) tidak ikut dimuat.
+- Konektor claude.ai: hanya **Elevenlabs MCP** (`https://api.elevenlabs.io/v1/mcp`) yang dimuat, dan hanya tool narasi di `claudeTools` yang diizinkan. Kalau konektornya dilepas atau diganti nama di claude.ai, job berhenti dengan `blocked`; sesuaikan nama tool di `cmd/worker/claude.go`.
 - Env worker `CLAUDE_EXTRA_ARGS` mengganti flag di baris terakhir, misalnya untuk menambah `--model` atau `--mcp-config`.
 
 ## Umum
