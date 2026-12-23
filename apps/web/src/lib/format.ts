@@ -1,4 +1,4 @@
-import type { Activity, Job, Platform, Stage } from './api'
+import type { Activity, Agent, Job, Platform, Stage } from './api'
 
 export const stageLabel: Record<Stage, string> = {
   handoff: 'Handoff',
@@ -40,6 +40,8 @@ export const jobKindLabel: Record<Job['kind'], string> = {
   revise: 'Revisi',
   final: 'Render final',
 }
+
+export const agentLabel: Record<Agent, string> = { codex: 'Codex', claude: 'Claude' }
 
 export const jobStatusLabel: Record<Job['status'], string> = {
   queued: 'Antre',
@@ -90,7 +92,7 @@ export function duration(from?: string, to?: string) {
 
 export function actorName(a: string) {
   if (a.startsWith('user:')) return a.slice(5)
-  return { chatgpt: 'ChatGPT', codex: 'Codex', system: 'Sistem', 'upload-link': 'Link upload', owner: 'Owner' }[a] ?? a
+  return { chatgpt: 'ChatGPT', codex: 'Codex', claude: 'Claude', system: 'Sistem', 'upload-link': 'Link upload', owner: 'Owner' }[a] ?? a
 }
 
 /** Plain-language description of an activity row. */
@@ -108,7 +110,7 @@ export function activityText(a: Activity) {
     case 'handoff.ready':
       return Array.isArray(d.missing) && d.missing.length ? `menandai handoff siap (kurang ${d.missing.join(', ')})` : 'menandai handoff lengkap'
     case 'job.queued':
-      return `mengantrekan ${jobKindLabel[d.kind as Job['kind']] ?? d.kind}${d.revision ? ` → ${d.revision}` : ''}`
+      return `mengantrekan ${jobKindLabel[d.kind as Job['kind']] ?? d.kind}${d.revision ? ` → ${d.revision}` : ''}${d.agent ? ` (${agentLabel[d.agent as Agent] ?? d.agent})` : ''}`
     case 'job.started':
       return `mulai ${jobKindLabel[d.kind as Job['kind']] ?? d.kind}`
     case 'job.succeeded':

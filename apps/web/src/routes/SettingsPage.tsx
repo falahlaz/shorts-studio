@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Button, Card, ErrorText, Field, Input, Mono, StatusDot } from '@/components/ui'
 import { api } from '@/lib/api'
-import { ago } from '@/lib/format'
+import { agentLabel, ago } from '@/lib/format'
 
 export function SettingsPage() {
   const s = useQuery({ queryKey: ['settings'], queryFn: api.settings, refetchInterval: 15_000 })
@@ -23,9 +23,9 @@ export function SettingsPage() {
             URL connector: <Mono>{s.data.mcp_url_hint}</Mono>. Token ada di file <Mono>.env</Mono> server (STUDIO_MCP_TOKEN).
           </p>
         )}
-        <Row label="Worker Codex">
+        <Row label="Worker produksi">
           <StatusDot tone={workerOnline ? 'done' : 'attention'} />
-          {!s.data?.worker_enabled ? 'Mati (token belum diset)' : workerOnline ? `Online · ${ago(s.data.worker_last_seen)}` : s.data?.worker_last_seen ? `Terakhir terlihat ${ago(s.data.worker_last_seen)}` : 'Belum pernah terhubung'}
+          {!s.data?.worker_enabled ? 'Mati (token belum diset)' : workerOnline ? `Online · ${s.data.worker_agents.map((a) => agentLabel[a]).join(', ')} · ${ago(s.data.worker_last_seen)}` : s.data?.worker_last_seen ? `Terakhir terlihat ${ago(s.data.worker_last_seen)}` : 'Belum pernah terhubung'}
         </Row>
         <Row label="Versi">
           <Mono>{s.data?.version}</Mono>

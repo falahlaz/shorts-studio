@@ -4,7 +4,7 @@ import { JobHeader, JobLog } from '@/components/JobLog'
 import { Card, Mono, Skeleton, StatusDot } from '@/components/ui'
 import { api, type Job } from '@/lib/api'
 import { cn } from '@/lib/cn'
-import { ago, jobKindLabel, jobStatusLabel } from '@/lib/format'
+import { ago, agentLabel, jobKindLabel, jobStatusLabel } from '@/lib/format'
 
 export function Jobs() {
   const q = useQuery({ queryKey: ['jobs'], queryFn: () => api.jobs(), refetchInterval: 30_000 })
@@ -14,7 +14,7 @@ export function Jobs() {
   return (
     <div className="mx-auto flex max-w-[1280px] flex-col gap-5 px-5 py-6 md:px-8">
       <div>
-        <h1 className="text-[26px] font-semibold tracking-[-0.02em]">Antrean Codex</h1>
+        <h1 className="text-[26px] font-semibold tracking-[-0.02em]">Antrean produksi</h1>
         <p className="mt-1 text-sm text-muted">Satu job jalan pada satu waktu. Worker di server mengambil job berikutnya otomatis.</p>
       </div>
       {q.isLoading ? (
@@ -42,7 +42,7 @@ export function Jobs() {
                     <Mono className="ml-auto">{ago(j.created_at)}</Mono>
                   </div>
                   <div className="truncate pl-4 text-xs text-subtle">
-                    {jobStatusLabel[j.status]}
+                    {jobStatusLabel[j.status]} · {agentLabel[j.agent]}
                     {j.revision ? ` · ${j.revision}` : ''} · {j.title}
                   </div>
                 </button>

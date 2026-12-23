@@ -11,7 +11,7 @@ import (
 	"github.com/falahlaz/shorts-studio/apps/server/internal/jobs"
 )
 
-// workerRoutes is the API the host Codex worker calls over loopback. It is
+// workerRoutes is the API the host worker calls over loopback. It is
 // refused when the request came through the tunnel and needs the worker token.
 func (s *Server) workerRoutes(mux *http.ServeMux) {
 	if s.Cfg.WorkerToken == "" {
@@ -44,12 +44,25 @@ func (s *Server) workerSeen() string {
 	return time.Unix(t, 0).UTC().Format(time.RFC3339)
 }
 
+// workerCan lists the agents the worker last said it can run.
+func (s *Server) workerCan() []string {
+	if a := s.workerAgents.Load(); a != nil {
+		return *a
+	}
+	return []string{}
+}
+
 func (s *Server) workerNext(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		WorkerID string `json:"worker_id"`
+		WorkerID string   `json:"worker_id"`
+		Agents   []string `json:"agents"` // agent CLIs installed on the host
 	}
 	json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in)
-	c, err := s.Jobs.Next(r.Context(), in.WorkerID)
+	if len(in.Agents) == 0 {
+		in.Agents = []string{jobs.AgentCodex} // a worker from before Claude support
+	}
+	s.workerAgents.Store(&in.Agents)
+	c, err := s.Jobs.Next(r.Context(), in.WorkerID, in.Agents)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

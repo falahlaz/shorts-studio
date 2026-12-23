@@ -1,6 +1,6 @@
-// Command worker runs Codex jobs for Shorts Studio on the host, where the
-// Codex CLI and its login live. It polls the app over loopback, runs one
-// `codex exec` at a time, streams its JSON events back, and reports the
+// Command worker runs production jobs for Shorts Studio on the host, where the
+// Codex and Claude CLIs and their logins live. It polls the app over loopback,
+// runs one `codex exec` or `claude -p` at a time, streams its JSON events back, and reports the
 // outcome. It never decides what to run: the owner queues jobs in the app.
 //
 //	STUDIO_URL=http://127.0.0.1:8094 STUDIO_WORKER_TOKEN=... CONTENT_ROOT=~/Contents worker
@@ -30,6 +30,7 @@ type claim struct {
 	ID             int64  `json:"id"`
 	Code           string `json:"code"`
 	Kind           string `json:"kind"`
+	Agent          string `json:"agent"`
 	Revision       string `json:"revision"`
 	EpisodeDir     string `json:"episode_dir"`
 	Workdir        string `json:"workdir"`
@@ -53,9 +54,31 @@ type finish struct {
 }
 
 type worker struct {
-	base, token, root, codex, id string
-	extra, resumeExtra           []string
-	hc                           *http.Client
+	base, token, root, id string
+	codex, claude         string
+	extra, resumeExtra    []string // Codex flags
+	claudeExtra           []string
+	hc                    *http.Client
+}
+
+// parsed is what one line of agent output means to the job.
+type parsed struct {
+	events  []event
+	session string
+	final   []byte // the final status message, when the stream carries it
+	err     string // the agent's own error message
+}
+
+// agents lists the CLIs installed on this host. Checked on every poll so a
+// newly installed one is picked up without a restart.
+func (w *worker) agents() []string {
+	out := []string{}
+	for _, a := range [][2]string{{"codex", w.codex}, {"claude", w.claude}} {
+		if _, err := exec.LookPath(a[1]); err == nil {
+			out = append(out, a[0])
+		}
+	}
+	return out
 }
 
 func main() {
@@ -63,12 +86,13 @@ func main() {
 	home, _ := os.UserHomeDir()
 	host, _ := os.Hostname()
 	w := &worker{
-		base:  strings.TrimRight(env("STUDIO_URL", "http://127.0.0.1:8094"), "/"),
-		token: os.Getenv("STUDIO_WORKER_TOKEN"),
-		root:  env("CONTENT_ROOT", filepath.Join(home, "Contents")),
-		codex: env("CODEX_BIN", "codex"),
-		id:    "worker@" + host,
-		hc:    &http.Client{Timeout: 30 * time.Second},
+		base:   strings.TrimRight(env("STUDIO_URL", "http://127.0.0.1:8094"), "/"),
+		token:  os.Getenv("STUDIO_WORKER_TOKEN"),
+		root:   env("CONTENT_ROOT", filepath.Join(home, "Contents")),
+		codex:  env("CODEX_BIN", "codex"),
+		claude: env("CLAUDE_BIN", "claude"),
+		id:     "worker@" + host,
+		hc:     &http.Client{Timeout: 30 * time.Second},
 	}
 	// New runs: --approve-for-me (implies the workspace-write sandbox, so no
 	// -s) with network for TTS and asset downloads. `exec resume` accepts
@@ -76,13 +100,16 @@ func main() {
 	// sandbox through config and never ask for approval (exec cannot answer).
 	w.extra = strings.Fields(env("CODEX_EXTRA_ARGS", `--approve-for-me -c sandbox_workspace_write.network_access=true`))
 	w.resumeExtra = strings.Fields(env("CODEX_RESUME_ARGS", `-c sandbox_mode="workspace-write" -c sandbox_workspace_write.network_access=true -c approval_policy="never"`))
+	// Bash is allowed outright because the sandbox cannot be switched off (see
+	// claudeSettings). No personal connectors (Gmail, Jira, ...) in production.
+	w.claudeExtra = strings.Fields(env("CLAUDE_EXTRA_ARGS", `--strict-mcp-config --allowedTools Bash,WebSearch,WebFetch`))
 	if w.token == "" {
 		fmt.Fprintln(os.Stderr, "STUDIO_WORKER_TOKEN is required")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	slog.Info("worker started", "app", w.base, "content_root", w.root)
+	slog.Info("worker started", "app", w.base, "content_root", w.root, "agents", w.agents())
 	for ctx.Err() == nil {
 		c, err := w.next(ctx)
 		if err != nil {
@@ -134,7 +161,7 @@ func (w *worker) post(ctx context.Context, path string, body any, out any) (int,
 
 func (w *worker) next(ctx context.Context) (*claim, error) {
 	var c claim
-	code, err := w.post(ctx, "/internal/worker/next", map[string]string{"worker_id": w.id}, &c)
+	code, err := w.post(ctx, "/internal/worker/next", map[string]any{"worker_id": w.id, "agents": w.agents()}, &c)
 	if err != nil || code == http.StatusNoContent {
 		return nil, err
 	}
@@ -143,7 +170,7 @@ func (w *worker) next(ctx context.Context) (*claim, error) {
 
 // run executes one job and always reports a finish, even on worker errors.
 func (w *worker) run(parent context.Context, c *claim) {
-	log := slog.With("job", c.ID, "code", c.Code, "kind", c.Kind)
+	log := slog.With("job", c.ID, "code", c.Code, "kind", c.Kind, "agent", c.Agent)
 	log.Info("job started")
 	res := w.exec(parent, c, log)
 	// Report with a fresh context so shutdown still records the outcome.
@@ -179,12 +206,29 @@ func (w *worker) exec(parent context.Context, c *claim, log *slog.Logger) finish
 	last := filepath.Join(tmp, "last.json")
 	os.WriteFile(schema, []byte(c.OutputSchema), 0o600)
 
-	args := codexArgs(c, workdir, epDir, last, schema, w.extra, w.resumeExtra)
+	name, bin, args := "codex", w.codex, codexArgs(c, workdir, epDir, last, schema, w.extra, w.resumeExtra)
+	parse := func(line []byte) parsed {
+		ev, sid := translate(line)
+		p := parsed{session: sid}
+		if ev != nil {
+			p.events = []event{*ev}
+		}
+		return p
+	}
+	if c.Agent == "claude" {
+		settings := filepath.Join(tmp, "settings.json")
+		if err := os.WriteFile(settings, []byte(claudeSettings), 0o600); err != nil {
+			return finish{Status: "failed", Reason: err.Error()}
+		}
+		name, bin, args = "claude", w.claude, claudeArgs(c, epDir, settings, w.claudeExtra)
+		parse = (&claudeStream{}).line
+	}
 	timeout := time.Duration(max(c.TimeoutMinutes, 10)) * time.Minute
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, w.codex, args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = workdir
+	cmd.Env = agentEnv(os.Environ())
 	cmd.Stdin = strings.NewReader(c.Prompt)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
@@ -193,7 +237,7 @@ func (w *worker) exec(parent context.Context, c *claim, log *slog.Logger) finish
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitWriter{w: &stderr, n: 64 << 10}
 	if err := cmd.Start(); err != nil {
-		return finish{Status: "failed", Reason: "codex tidak bisa dijalankan: " + err.Error()}
+		return finish{Status: "failed", Reason: name + " tidak bisa dijalankan: " + err.Error()}
 	}
 
 	// Batch events to the app; the reply says whether the owner cancelled.
@@ -235,18 +279,30 @@ func (w *worker) exec(parent context.Context, c *claim, log *slog.Logger) finish
 			}
 		}
 	}()
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 1<<20), 8<<20)
-	for sc.Scan() {
-		line := sc.Bytes()
-		ev, sid := translate(line)
-		if sid != "" {
-			session = sid
-		}
-		if ev != nil {
+	// No line limit: Claude inlines the images it looks at, and a scanner that
+	// gives up on a long line would leave the agent blocked on a full pipe.
+	var final []byte
+	agentErr := ""
+	rd := bufio.NewReaderSize(stdout, 1<<20)
+	for {
+		line, rerr := rd.ReadBytes('\n')
+		if line = bytes.TrimSpace(line); len(line) > 0 {
+			p := parse(line)
+			if p.session != "" {
+				session = p.session
+			}
+			if p.final != nil {
+				final = p.final
+			}
+			if p.err != "" {
+				agentErr = p.err
+			}
 			mu.Lock()
-			batch = append(batch, *ev)
+			batch = append(batch, p.events...)
 			mu.Unlock()
+		}
+		if rerr != nil {
+			break
 		}
 	}
 	err = cmd.Wait()
@@ -270,7 +326,10 @@ func (w *worker) exec(parent context.Context, c *claim, log *slog.Logger) finish
 		res.Status, res.Reason = "failed", "worker dimatikan saat job jalan"
 		return res
 	}
-	msg, _ := os.ReadFile(last)
+	msg := final
+	if msg == nil {
+		msg, _ = os.ReadFile(last) // Codex writes it with -o
+	}
 	res.Summary = strings.TrimSpace(string(msg))
 	var st struct {
 		Status string `json:"status"`
@@ -281,12 +340,26 @@ func (w *worker) exec(parent context.Context, c *claim, log *slog.Logger) finish
 		return res
 	}
 	res.Status = "failed"
-	if err != nil {
-		res.Reason = fmt.Sprintf("codex keluar dengan error (%v): %s", err, tail(stderr.String(), 600))
-	} else {
-		res.Reason = "codex selesai tanpa status akhir yang valid"
+	switch {
+	case agentErr != "":
+		res.Reason = name + " berhenti: " + tail(agentErr, 600)
+	case err != nil:
+		res.Reason = fmt.Sprintf("%s keluar dengan error (%v): %s", name, err, tail(stderr.String(), 600))
+	default:
+		res.Reason = name + " selesai tanpa status akhir yang valid"
 	}
 	return res
+}
+
+// agentEnv drops the app's own secrets, which the unit loads from .env.
+func agentEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "STUDIO_") {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 // translate turns one `codex exec --json` line into a compact job event and

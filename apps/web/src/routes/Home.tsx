@@ -7,7 +7,7 @@ import { Button, Card, Dialog, ErrorText, Field, Input, Mono, Segmented, Skeleto
 import { api, posterURL, type Episode, type Stage } from '@/lib/api'
 import { useMe } from '@/lib/auth'
 import { cn } from '@/lib/cn'
-import { ago, jobKindLabel, slugify, stageLabel } from '@/lib/format'
+import { agentLabel, ago, jobKindLabel, slugify, stageLabel } from '@/lib/format'
 
 const today = new Intl.DateTimeFormat('id-ID', { weekday: 'long', day: 'numeric', month: 'long' })
 
@@ -204,7 +204,7 @@ function RunningCard({ jobId }: { jobId: number }) {
     <Card className="flex flex-col gap-3 p-4">
       <div className="flex items-center gap-2 text-[13px]">
         <StatusDot tone="running" pulse={j.status === 'running'} />
-        <span className="font-medium text-running">{j.status === 'running' ? 'Codex sedang kerja' : 'Antre untuk Codex'}</span>
+        <span className="font-medium text-running">{j.status === 'running' ? `${agentLabel[j.agent]} sedang kerja` : `Antre untuk ${agentLabel[j.agent]}`}</span>
         <Mono className="ml-auto">{j.started_at ? ago(j.started_at) : ago(j.created_at)}</Mono>
       </div>
       <div className="text-[15px] font-semibold">

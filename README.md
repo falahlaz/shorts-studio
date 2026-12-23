@@ -1,16 +1,16 @@
 # Shorts Studio
 
-CMS produksi YouTube Shorts: handoff dari ChatGPT (MCP) → produksi Codex → review → final → distribusi (YouTube, TikTok, Facebook).
+CMS produksi YouTube Shorts: handoff dari ChatGPT (MCP) → produksi Codex atau Claude → review → final → distribusi (YouTube, TikTok, Facebook).
 
 - Rencana: [docs/PLAN.md](docs/PLAN.md) · catatan MCP/Fase 0: [docs/MCP.md](docs/MCP.md)
 - Backend Go (`apps/server`), web React + Vite + Tailwind (`apps/web`), SQLite di `/data/studio.db`.
-- Kontrak Codex dan worker: [docs/CODEX-CONTRACT.md](docs/CODEX-CONTRACT.md).
+- Kontrak agent dan worker: [docs/CODEX-CONTRACT.md](docs/CODEX-CONTRACT.md).
 
 ## Cara pakai (alur)
 
 1. **ChatGPT** (connector MCP Shorts Studio): `create_episode` → `save_handoff_file` (CODEX_PROMPT.md, script_locked.txt, shot_directions.md, acceptance_criteria.md, dst.) → `save_image` / `request_upload_link` (storyboard, thumbnail) → `save_publish_package` per platform → `mark_handoff_ready`.
-2. **Web** (`studio.arunoir.space`): episode muncul di Beranda → **Mulai produksi** → worker menjalankan `codex exec` di host → preview masuk `review/r0001/`.
-3. **Review**: tonton, catat per detik (tombol N), lalu bilang ke ChatGPT “cek review EPxxx” → `get_review` + `submit_revision_prompt` → **Jalankan di Codex** → `r0002`. MCP mati? “Salin brief” lalu tempel ke chat.
+2. **Web** (`studio.arunoir.space`): episode muncul di Beranda → pilih **Codex** atau **Claude** → **Mulai produksi** → worker menjalankannya di host → preview masuk `review/r0001/`.
+3. **Review**: tonton, catat per detik (tombol N), lalu bilang ke ChatGPT “cek review EPxxx” → `get_review` + `submit_revision_prompt` → **Jalankan di Codex/Claude** → `r0002`. MCP mati? “Salin brief” lalu tempel ke chat.
 4. **Approve & render final** → `final/` → **Setujui & kirim ke distribusi**.
 5. **Siap upload**: Evira download video + thumbnail, salin caption TikTok/FB, tandai **Sudah upload**. Lo untuk YouTube.
 
@@ -26,7 +26,7 @@ make build && STUDIO_DATA_DIR=./.dev STUDIO_COOKIE_SECURE=false ./bin/shorts-stu
 
 ## Deploy (arunoir)
 
-Push ke `main` → GitHub Actions: test (Go + web), lalu SSH ke arunoir lewat Cloudflare Tunnel dan jalanin `deploy/deploy.sh` (checkout `~/apps/shorts-studio/src`, backup DB, build image, `compose up`, update worker kalau berubah dan Codex lagi nganggur). Secret repo: `SSH_PRIVATE_KEY`, `SSH_HOST`, `SSH_USER`. Manual:
+Push ke `main` → GitHub Actions: test (Go + web), lalu SSH ke arunoir lewat Cloudflare Tunnel dan jalanin `deploy/deploy.sh` (checkout `~/apps/shorts-studio/src`, backup DB, build image, `compose up`, update worker kalau berubah dan nggak ada job jalan). Secret repo: `SSH_PRIVATE_KEY`, `SSH_HOST`, `SSH_USER`. Manual:
 
 App jalan di Docker dari `~/apps/shorts-studio` (`docker-compose.yml` + `.env`, contoh di `deploy/`). Port `127.0.0.1:8094`, publik lewat tunnel Cloudflare `shorts-studio` (`~/.cloudflared/shorts-studio.yml`, unit `cloudflared-shorts-studio` di systemd --user).
 

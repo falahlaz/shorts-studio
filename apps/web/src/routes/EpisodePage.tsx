@@ -19,8 +19,9 @@ import {
   TonePill,
 } from '@/components/ui'
 import { api, fileURL, posterURL, type EpFile, type EpisodeDetail, type Platform } from '@/lib/api'
+import { AgentPicker, useAgent } from '@/components/AgentPicker'
 import { cn } from '@/lib/cn'
-import { activityText, actorName, ago, bytes, platformLabel, stageLabel } from '@/lib/format'
+import { activityText, actorName, agentLabel, ago, bytes, platformLabel, stageLabel } from '@/lib/format'
 import { useEpisodeFromRoute } from '@/lib/episode'
 
 const steps = ['handoff', 'production', 'review', 'final_render', 'final', 'distribution', 'published'] as const
@@ -105,7 +106,7 @@ function EpisodeView({ e }: { e: EpisodeDetail }) {
             { value: 'overview', label: 'Handoff' },
             { value: 'publish', label: 'Paket publish' },
             { value: 'files', label: `File · ${e.files.length}` },
-            { value: 'jobs', label: `Codex · ${e.jobs?.length ?? 0}` },
+            { value: 'jobs', label: `Produksi · ${e.jobs?.length ?? 0}` },
             { value: 'activity', label: 'Aktivitas' },
           ]}
         />
@@ -153,7 +154,8 @@ function NextAction({ e }: { e: EpisodeDetail }) {
     qc.invalidateQueries({ queryKey: ['episode', e.id] })
     qc.invalidateQueries({ queryKey: ['jobs'] })
   }
-  const produce = useMutation({ mutationFn: () => api.startJob(e.id, 'produce'), onSuccess: refresh })
+  const [agent, setAgent] = useAgent(e)
+  const produce = useMutation({ mutationFn: () => api.startJob(e.id, 'produce', agent), onSuccess: refresh })
   const approve = useMutation({ mutationFn: () => api.approveFinal(e.id), onSuccess: refresh })
   const legacyStage = useMutation({
     mutationFn: (stage: 'review' | 'published') => api.setLegacyStage(e.id, stage),
@@ -224,10 +226,14 @@ function NextAction({ e }: { e: EpisodeDetail }) {
             <p className="mt-1 text-sm text-muted">
               {missing.length
                 ? `ChatGPT belum menyimpan: ${missing.join(', ')}.`
-                : 'Codex akan membuat preview pertama (r0001) dari CODEX_PROMPT.md.'}
+                : `${agentLabel[agent]} akan membuat preview pertama (r0001) dari CODEX_PROMPT.md.`}
             </p>
+            {agent === 'claude' && (
+              <p className="mt-1 text-sm text-attention">Claude belum tersambung ke ElevenLabs. Pilih ini kalau file narasinya sudah ada.</p>
+            )}
             <ErrorText error={produce.error} />
           </div>
+          <AgentPicker value={agent} onChange={setAgent} className="self-start md:self-auto" />
           <Button variant="primary" disabled={missing.length > 0 || produce.isPending} onClick={() => produce.mutate()}>
             Mulai produksi
           </Button>
@@ -596,7 +602,7 @@ function FilesTab({ e }: { e: EpisodeDetail }) {
 
 function JobsTab({ e }: { e: EpisodeDetail }) {
   const [open, setOpen] = useState<number | null>(e.jobs?.[0]?.id ?? null)
-  if (!e.jobs?.length) return <p className="text-sm text-subtle">Codex belum pernah dijalankan untuk episode ini.</p>
+  if (!e.jobs?.length) return <p className="text-sm text-subtle">Belum ada job produksi untuk episode ini.</p>
   return (
     <div className="flex flex-col gap-3">
       {e.jobs.map((j) => (
@@ -622,6 +628,7 @@ function JobSummaryLine({ job }: { job: NonNullable<EpisodeDetail['jobs']>[numbe
       <Mono>#{job.id}</Mono>
       <span className="font-medium">{job.kind === 'produce' ? 'Produksi' : job.kind === 'revise' ? 'Revisi' : 'Render final'}</span>
       {job.revision && <Mono>{job.revision}</Mono>}
+      <span className="text-xs text-muted">{agentLabel[job.agent]}</span>
       <span className="ml-auto text-xs text-muted">{ago(job.created_at)}</span>
       <span
         className={cn(
@@ -642,7 +649,7 @@ function ActivityTab({ e }: { e: EpisodeDetail }) {
       {e.activity.map((a) => (
         <li key={a.id} className="flex gap-3 border-b border-line py-2 text-sm last:border-0">
           <Mono className="w-24 shrink-0">{ago(a.ts)}</Mono>
-          <span className={cn('w-20 shrink-0 font-medium', a.actor === 'chatgpt' ? 'text-chatgpt' : a.actor === 'codex' ? 'text-running' : 'text-fg-soft')}>
+          <span className={cn('w-20 shrink-0 font-medium', a.actor === 'chatgpt' ? 'text-chatgpt' : a.actor === 'codex' || a.actor === 'claude' ? 'text-running' : 'text-fg-soft')}>
             {actorName(a.actor)}
           </span>
           <span className="min-w-0 flex-1 text-muted">{activityText(a)}</span>

@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, ErrorText, Mono, StatusDot, Textarea, TonePill } from '@/components/ui'
-import { api, type Job, type JobEvent } from '@/lib/api'
+import { api, type Agent, type Job, type JobEvent } from '@/lib/api'
 import { cn } from '@/lib/cn'
-import { clock, duration, jobKindLabel, jobStatusLabel } from '@/lib/format'
+import { agentLabel, clock, duration, jobKindLabel, jobStatusLabel } from '@/lib/format'
 import { useLiveEvents } from '@/lib/live'
 
 export function jobTone(s: Job['status']) {
@@ -12,7 +12,7 @@ export function jobTone(s: Job['status']) {
   )[s]
 }
 
-/** Live log of one Codex run: loads history, then appends SSE events. */
+/** Live log of one agent run: loads history, then appends SSE events. */
 export function JobLog({ job, className }: { job: Job; className?: string }) {
   const [events, setEvents] = useState<JobEvent[]>([])
   const last = useRef(0)
@@ -93,7 +93,9 @@ function LogLine({ ev }: { ev: JobEvent }) {
 export function JobHeader({ job }: { job: Job }) {
   const qc = useQueryClient()
   const cancel = useMutation({ mutationFn: () => api.cancelJob(job.id), onSuccess: () => qc.invalidateQueries({ queryKey: ['jobs'] }) })
-  const retry = useMutation({ mutationFn: () => api.retryJob(job.id), onSuccess: () => qc.invalidateQueries({ queryKey: ['jobs'] }) })
+  const retry = useMutation({ mutationFn: (agent: Agent) => api.retryJob(job.id, agent), onSuccess: () => qc.invalidateQueries({ queryKey: ['jobs'] }) })
+  const name = agentLabel[job.agent]
+  const other: Agent = job.agent === 'claude' ? 'codex' : 'claude'
   const [answer, setAnswer] = useState('')
   const cont = useMutation({
     mutationFn: () => api.continueJob(job.id, answer),
@@ -116,7 +118,7 @@ export function JobHeader({ job }: { job: Job }) {
           {job.revision ? ` → ${job.revision}` : ''}
         </span>
         <Mono className="ml-auto">
-          #{job.id} · {job.started_at ? duration(job.started_at, job.finished_at) : 'belum mulai'}
+          {name} · #{job.id} · {job.started_at ? duration(job.started_at, job.finished_at) : 'belum mulai'}
         </Mono>
       </div>
       {job.attention_reason && (
@@ -127,10 +129,10 @@ export function JobHeader({ job }: { job: Job }) {
       {job.status === 'needs_attention' && (
         <div className="flex flex-col gap-2 rounded-xl border border-line p-3">
           <label htmlFor={`answer-${job.id}`} className="text-sm font-medium">
-            Jawab Codex
+            Jawab {name}
           </label>
           <p className="text-[13px] text-muted">
-            Tulis persetujuan atau keputusan lo. Jawaban disimpan di handoff/APPROVALS.md, lalu Codex lanjut dari sesi yang sama tanpa mengulang dari awal.
+            Tulis persetujuan atau keputusan lo. Jawaban disimpan di handoff/APPROVALS.md, lalu {name} lanjut dari sesi yang sama tanpa mengulang dari awal.
           </p>
           <Textarea
             id={`answer-${job.id}`}
@@ -153,9 +155,14 @@ export function JobHeader({ job }: { job: Job }) {
           </Button>
         )}
         {(job.status === 'failed' || job.status === 'needs_attention') && (
-          <Button variant="secondary" disabled={retry.isPending} onClick={() => retry.mutate()}>
-            {job.status === 'needs_attention' ? 'Ulangi dari awal' : 'Ulangi'}
-          </Button>
+          <>
+            <Button variant="secondary" disabled={retry.isPending} onClick={() => retry.mutate(job.agent)}>
+              {job.status === 'needs_attention' ? 'Ulangi dari awal' : 'Ulangi'}
+            </Button>
+            <Button variant="ghost" disabled={retry.isPending} onClick={() => retry.mutate(other)}>
+              Ulangi pakai {agentLabel[other]}
+            </Button>
+          </>
         )}
       </div>
       <ErrorText error={cancel.error ?? retry.error ?? cont.error} />
